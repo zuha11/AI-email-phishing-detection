@@ -180,12 +180,7 @@ function normalizeEmail(
     ],
     readString(
       nestedPrediction,
-      [
-        "primary_category",
-        "predicted_category",
-        "category",
-        "label",
-      ],
+      ["primary_category", "predicted_category", "category", "label"],
       "Unclassified"
     )
   );
@@ -203,14 +198,6 @@ function normalizeEmail(
     "Unknown sender"
   );
 
-  const subject = readString(item, ["subject", "title"], "(No subject)");
-
-  const preview = readString(
-    item,
-    ["snippet", "preview", "body", "text", "message"],
-    "No message preview available."
-  );
-
   return {
     id: readString(
       item,
@@ -219,12 +206,18 @@ function normalizeEmail(
     ),
     sender: readString(item, ["sender_name", "from_name"], fromValue),
     address: fromValue,
-    subject,
-    preview,
-    time: readString(
+    subject: readString(item, ["subject", "title"], "(No subject)"),
+    preview: readString(
       item,
-      ["date", "time", "received_at", "timestamp"]
+      ["snippet", "preview", "body", "text", "message"],
+      "No message preview available."
     ),
+    time: readString(item, [
+      "date",
+      "time",
+      "received_at",
+      "timestamp",
+    ]),
     category: normalizeCategory(categoryValue),
     raw: item,
   };
@@ -241,9 +234,7 @@ function extractEmails(payload: unknown): CategoryEmail[] {
   ];
 
   function findArray(value: unknown, depth = 0): unknown[] {
-    if (Array.isArray(value)) {
-      return value;
-    }
+    if (Array.isArray(value)) return value;
 
     if (!value || typeof value !== "object" || depth > 3) {
       return [];
@@ -262,10 +253,7 @@ function extractEmails(payload: unknown): CategoryEmail[] {
 
       if (nested && typeof nested === "object") {
         const result = findArray(nested, depth + 1);
-
-        if (result.length > 0) {
-          return result;
-        }
+        if (result.length > 0) return result;
       }
     }
 
@@ -409,7 +397,6 @@ function Categories() {
     }
 
     console.log("POC4 final category counts:", counts);
-
     return counts;
   }, [emails]);
 
@@ -418,11 +405,22 @@ function Categories() {
       selectedCategory
         ? emails.filter(
             (email) =>
-              categoryKey(email.category) === categoryKey(selectedCategory)
+              categoryKey(email.category) ===
+              categoryKey(selectedCategory)
           )
         : [],
     [emails, selectedCategory]
   );
+
+  const handleCategoryClick = (categoryName: string) => {
+    console.log("CATEGORY CLICKED:", categoryName);
+
+    setSelectedCategory((current) =>
+      current === categoryName ? null : categoryName
+    );
+
+    setSelectedEmail(null);
+  };
 
   return (
     <main className="category-page">
@@ -435,6 +433,8 @@ function Categories() {
           color: #202124;
           overflow-y: auto;
           font-family: inherit;
+          position: relative;
+          isolation: isolate;
         }
 
         .category-page *,
@@ -447,6 +447,9 @@ function Categories() {
           max-width: 1200px;
           margin: 0 auto;
           padding: 36px 38px 55px;
+          position: relative;
+          z-index: 10;
+          pointer-events: auto;
         }
 
         .category-intro-row {
@@ -457,9 +460,7 @@ function Categories() {
           margin-bottom: 24px;
         }
 
-        .category-intro {
-          min-width: 0;
-        }
+        .category-intro { min-width: 0; }
 
         .category-intro h1 {
           margin: 0;
@@ -528,9 +529,16 @@ function Categories() {
           display: grid;
           grid-template-columns: repeat(3, minmax(0, 1fr));
           gap: 18px;
+          position: relative;
+          z-index: 20;
+          isolation: isolate;
+          pointer-events: auto;
         }
 
         .category-card {
+          position: relative;
+          z-index: 1;
+          pointer-events: auto;
           min-height: 176px;
           padding: 24px 26px;
           border: 1px solid #efeff4;
@@ -543,11 +551,21 @@ function Categories() {
           display: flex;
           flex-direction: column;
           justify-content: space-between;
+          width: 100%;
+          font: inherit;
+          appearance: none;
+          -webkit-appearance: none;
+          touch-action: manipulation;
         }
 
         .category-card:hover {
           transform: translateY(-2px);
           box-shadow: 0 9px 24px rgba(38,35,77,.07);
+        }
+
+        .category-card:focus-visible {
+          outline: 3px solid #8751d8;
+          outline-offset: 3px;
         }
 
         .category-card.selected {
@@ -638,9 +656,7 @@ function Categories() {
           overflow-wrap: anywhere;
         }
 
-        .category-ai-text strong {
-          color: #56369c;
-        }
+        .category-ai-text strong { color: #56369c; }
 
         .category-message {
           margin: 20px 0;
@@ -719,17 +735,13 @@ function Categories() {
           outline-offset: -3px;
         }
 
-        .category-email-item:hover {
-          background: #faf8ff;
-        }
+        .category-email-item:hover { background: #faf8ff; }
 
         .category-email-item:focus-visible {
           outline: 2px solid #8751d8;
         }
 
-        .category-email-item:last-child {
-          border-bottom: 0;
-        }
+        .category-email-item:last-child { border-bottom: 0; }
 
         .category-email-avatar {
           width: 38px;
@@ -742,10 +754,7 @@ function Categories() {
           background: #f1ecff;
         }
 
-        .category-email-main {
-          min-width: 0;
-          flex: 1;
-        }
+        .category-email-main { min-width: 0; flex: 1; }
 
         .category-email-sender {
           font-size: 13px;
@@ -795,9 +804,8 @@ function Categories() {
           font-size: 21px;
           cursor: pointer;
           box-shadow: 0 5px 16px rgba(0,0,0,.2);
+          z-index: 30;
         }
-
-        /* GLOBAL DARK MODE */
 
         [data-theme="dark"] .category-page {
           background: var(--sm-dark-page, #11111b);
@@ -853,17 +861,12 @@ function Categories() {
           color: var(--sm-dark-text, #eeeaf7);
         }
 
-        [data-theme="dark"] .category-card-description {
-          color: var(--sm-dark-muted, #aaa4b8);
-        }
-
+        [data-theme="dark"] .category-card-description,
         [data-theme="dark"] .category-count-text {
           color: var(--sm-dark-muted, #aaa4b8);
         }
 
-        [data-theme="dark"] .category-count {
-          color: #b6a0ff;
-        }
+        [data-theme="dark"] .category-count { color: #b6a0ff; }
 
         [data-theme="dark"] .category-icon.finance,
         [data-theme="dark"] .category-icon.newsletters {
@@ -915,13 +918,8 @@ function Categories() {
           color: #d1bdff;
         }
 
-        [data-theme="dark"] .category-ai-text {
-          color: #c7b9e4;
-        }
-
-        [data-theme="dark"] .category-ai-text strong {
-          color: #e0d2ff;
-        }
+        [data-theme="dark"] .category-ai-text { color: #c7b9e4; }
+        [data-theme="dark"] .category-ai-text strong { color: #e0d2ff; }
 
         [data-theme="dark"] .category-message.error {
           color: #fecaca;
@@ -948,25 +946,20 @@ function Categories() {
           color: var(--sm-dark-text, #eeeaf7);
         }
 
-        [data-theme="dark"] .category-email-heading p {
+        [data-theme="dark"] .category-email-heading p,
+        [data-theme="dark"] .category-email-address,
+        [data-theme="dark"] .category-email-time {
           color: var(--sm-dark-muted, #aaa4b8);
         }
 
-        [data-theme="dark"] .category-back {
-          color: #b6a0ff;
-        }
-
-        [data-theme="dark"] .category-back:hover {
-          color: #d2c4ff;
-        }
+        [data-theme="dark"] .category-back { color: #b6a0ff; }
+        [data-theme="dark"] .category-back:hover { color: #d2c4ff; }
 
         [data-theme="dark"] .category-email-item {
           border-bottom-color: var(--sm-dark-border, #343143);
         }
 
-        [data-theme="dark"] .category-email-item:hover {
-          background: #292638;
-        }
+        [data-theme="dark"] .category-email-item:hover { background: #292638; }
 
         [data-theme="dark"] .category-email-avatar {
           background: #34294f;
@@ -977,21 +970,8 @@ function Categories() {
           color: var(--sm-dark-text, #eeeaf7);
         }
 
-        [data-theme="dark"] .category-email-address {
-          color: var(--sm-dark-muted, #aaa4b8);
-        }
-
-        [data-theme="dark"] .category-email-subject {
-          color: #e2ddec;
-        }
-
-        [data-theme="dark"] .category-email-preview {
-          color: #aaa4b8;
-        }
-
-        [data-theme="dark"] .category-email-time {
-          color: var(--sm-dark-muted, #aaa4b8);
-        }
+        [data-theme="dark"] .category-email-subject { color: #e2ddec; }
+        [data-theme="dark"] .category-email-preview { color: #aaa4b8; }
 
         [data-theme="dark"] .category-email-section > div[style] {
           color: var(--sm-dark-text, #eeeaf7) !important;
@@ -1012,58 +992,29 @@ function Categories() {
           color: #fff;
         }
 
-        [data-theme="dark"] .category-help:hover {
-          background: #6259df;
-        }
+        [data-theme="dark"] .category-help:hover { background: #6259df; }
 
         @media (max-width: 950px) {
           .category-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
           }
 
-          .category-content {
-            padding: 30px 20px 45px;
-          }
+          .category-content { padding: 30px 20px 45px; }
         }
 
         @media (max-width: 650px) {
-          .category-grid {
-            grid-template-columns: 1fr;
-          }
-
-          .category-intro-row {
-            gap: 12px;
-          }
-
-          .category-intro h1 {
-            font-size: 22px;
-          }
-
-          .category-refresh {
-            padding: 10px;
-          }
-
-          .category-refresh span {
-            display: none;
-          }
-
-          .category-email-item {
-            padding: 15px;
-          }
-
-          .category-email-time {
-            display: none;
-          }
+          .category-grid { grid-template-columns: 1fr; }
+          .category-intro-row { gap: 12px; }
+          .category-intro h1 { font-size: 22px; }
+          .category-refresh { padding: 10px; }
+          .category-refresh span { display: none; }
+          .category-email-item { padding: 15px; }
+          .category-email-time { display: none; }
         }
 
         @media (max-width: 420px) {
-          .category-intro-row {
-            flex-direction: column;
-          }
-
-          .category-refresh span {
-            display: inline;
-          }
+          .category-intro-row { flex-direction: column; }
+          .category-refresh span { display: inline; }
         }
       `}</style>
 
@@ -1118,7 +1069,6 @@ function Categories() {
         {error && (
           <div className="category-message error" role="alert">
             <AlertCircle size={18} />
-
             <div>
               <strong>Could not load categorized emails.</strong>
               <div>{error}</div>
@@ -1127,7 +1077,6 @@ function Categories() {
                 endpoint returns categorized emails. If the browser reports
                 a CORS error, the backend must allow your Vite frontend origin.
               </div>
-
               <button
                 type="button"
                 className="category-back"
@@ -1153,13 +1102,9 @@ function Categories() {
                 className={`category-card ${
                   isSelected ? "selected" : ""
                 }`}
-                onClick={() => {
-                  setSelectedCategory(
-                    isSelected ? null : category.name
-                  );
-                  setSelectedEmail(null);
-                }}
+                onClick={() => handleCategoryClick(category.name)}
                 aria-pressed={isSelected}
+                aria-label={`Open ${category.name}, ${count} emails`}
               >
                 <div>
                   <div className={`category-icon ${category.className}`}>
@@ -1179,7 +1124,6 @@ function Categories() {
                   <span className="category-count-text">
                     {count === 1 ? "1 email" : `${count} emails`}
                   </span>
-
                   <span className="category-count">{count}</span>
                 </div>
               </button>

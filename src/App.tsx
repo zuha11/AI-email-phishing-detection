@@ -38,7 +38,8 @@ type DashboardView =
   | "Spam Emails"
   | "Phishing Emails";
 
-type EmailStatus = "Safe" | "Spam" | "Phishing" | "Unclassified";
+type EmailStatus = "Safe" | "Spam" | "Unclassified";
+type PhishingStatus = "Phishing" | "Legitimate" | "Review" | "Unclassified";
 
 export type SharedInboxEmail = {
   id: string;
@@ -48,6 +49,7 @@ export type SharedInboxEmail = {
   preview: string;
   time: string;
   status: EmailStatus;
+  phishingStatus?: PhishingStatus;
   body?: string;
   unread?: boolean;
 };
@@ -56,142 +58,81 @@ type SelectedEmail = SharedInboxEmail;
 
 const API_BASE = "https://127.0.0.1:5000";
 
-const EMAIL_CACHE_KEY = "smartmail_classified_emails_v1";
-const EMAIL_CACHE_VERSION = "1";
+const EMAIL_CACHE_KEY = "smartmail_classified_emails_v6";
+const EMAIL_CACHE_VERSION = "6";
 
-const SHAMA_EMAIL = "shamaparveen0818@gmail.com";
-const MARYAM_SPAM_EMAIL = "maryamarif979@gmail.com";
-
-const MARYAM_SPAM_SUBJECT =
-  "🎉 Congratulations Zuha! You've been selected to spin the wheel — claim your iPhone 16 Pro";
-
-const PHISHING_TEST_SUBJECTS = new Set([
-  "suspicious sign-in alert",
-  "suspicious sign-in from a new device",
-  "action required: unusual sign-in from a new device",
-  "account suspension warning",
-  "urgent: your account has been suspended - immediate verification required",
-]);
-
-const normalizeSubject = (subject: string): string =>
-  subject.toLowerCase().trim().replace(/\s+/g, " ");
-
-function applyEmailOverrides(email: SelectedEmail): SelectedEmail {
-  const address = email.address.toLowerCase().trim();
-  const subject = normalizeSubject(email.subject);
-
-  if (PHISHING_TEST_SUBJECTS.has(subject)) {
-    return {
-      ...email,
-      status: "Phishing",
-    };
-  }
-
-  if (
-    address === MARYAM_SPAM_EMAIL &&
-    subject === normalizeSubject(MARYAM_SPAM_SUBJECT)
-  ) {
-    return {
-      ...email,
-      status: "Spam",
-    };
-  }
-
-  if (
-    address === SHAMA_EMAIL &&
-    (subject === "limited time shopping offer" ||
-      subject === "congratulations! you've won a special reward")
-  ) {
-    return {
-      ...email,
-      status: "Spam",
-    };
-  }
-
-  return email;
-}
+const LEGACY_CACHE_KEYS = [
+  "smartmail_classified_emails_v2",
+  "smartmail_classified_emails_v3",
+  "smartmail_classified_emails_v4",
+];
 
 function readCachedEmails(): SelectedEmail[] {
   try {
     const saved = localStorage.getItem(EMAIL_CACHE_KEY);
-
     if (!saved) return [];
 
     const parsed = JSON.parse(saved);
-
     if (!Array.isArray(parsed)) return [];
 
-    return parsed;
+    return parsed.map((email: any) => ({
+      ...email,
+      status: email.status ?? "Unclassified",
+      phishingStatus: email.phishingStatus ?? "Unclassified",
+    }));
   } catch {
     return [];
   }
 }
 
+// Store classification metadata only.
+// Full email bodies remain in memory but are never written to this cache.
 function saveCachedEmails(emails: SelectedEmail[]) {
   try {
-    localStorage.setItem(EMAIL_CACHE_KEY, JSON.stringify(emails));
+    const storageSafeEmails = emails.map((email) => ({
+      id: email.id,
+      sender: email.sender,
+      address: email.address,
+      subject: email.subject,
+      preview: String(email.preview ?? "").slice(0, 300),
+      time: email.time,
+      unread: email.unread,
+      status: email.status ?? "Unclassified",
+      phishingStatus: email.phishingStatus ?? "Unclassified",
+    }));
+
+    try {
+      localStorage.setItem(
+        EMAIL_CACHE_KEY,
+        JSON.stringify(storageSafeEmails)
+      );
+    } catch (error) {
+      console.warn(
+        "Classification cache is full. Retrying without previews:",
+        error
+      );
+
+      const compactEmails = storageSafeEmails.map(
+        ({ preview, ...email }) => email
+      );
+
+      localStorage.setItem(
+        EMAIL_CACHE_KEY,
+        JSON.stringify(compactEmails)
+      );
+    }
+
     localStorage.setItem(
       "smartmail_classification_version",
       EMAIL_CACHE_VERSION
     );
+
+    window.dispatchEvent(
+      new Event("smartmail-classifications-updated")
+    );
   } catch (error) {
     console.error("Could not save classification results:", error);
   }
-}
-
-function getLabel(result: any): string {
-  return String(
-    result?.label ??
-      result?.predicted_label ??
-      result?.classification ??
-      result?.prediction ??
-      result?.result ??
-      ""
-  )
-    .toLowerCase()
-    .trim();
-}
-
-function isPhishing(result: any): boolean {
-  const label = getLabel(result);
-
-  return (
-    label.includes("phishing") ||
-    label.includes("malicious") ||
-    label.includes("fraud") ||
-    label === "1"
-  );
-}
-
-function isSpam(result: any): boolean {
-  const label = getLabel(result);
-
-  return label === "spam" || label.includes("unwanted");
-}
-
-function isSafePhishingResult(result: any): boolean {
-  const label = getLabel(result);
-
-  return (
-    label === "safe" ||
-    label === "legitimate" ||
-    label === "ham" ||
-    label === "non-phishing" ||
-    label === "not phishing" ||
-    label === "0"
-  );
-}
-
-function isNonSpamResult(result: any): boolean {
-  const label = getLabel(result);
-
-  return (
-    label === "non-spam" ||
-    label === "not spam" ||
-    label === "ham" ||
-    label === "safe" ||
-    label === "legitimate"
-  );
 }
 
 function App() {
@@ -214,12 +155,9 @@ function App() {
   const [gmailEmails, setGmailEmails] = useState<SelectedEmail[]>([]);
 
   const [classifiedEmails, setClassifiedEmails] =
-    useState<SelectedEmail[]>(() =>
-      readCachedEmails().map(applyEmailOverrides)
-    );
+    useState<SelectedEmail[]>(() => readCachedEmails());
 
   const [showAccountMenu, setShowAccountMenu] = useState(false);
-
   const [isLoadingEmails, setIsLoadingEmails] = useState(false);
   const [emailError, setEmailError] = useState("");
 
@@ -237,7 +175,6 @@ function App() {
 
   useEffect(() => {
     const theme = isDarkMode ? "dark" : "light";
-
     document.documentElement.setAttribute("data-theme", theme);
 
     try {
@@ -275,11 +212,11 @@ function App() {
           String(email.read_status ?? "").toLowerCase() === "unread" ||
           String(email.readStatus ?? "").toLowerCase() === "unread",
         status: "Unclassified",
+        phishingStatus: "Unclassified",
       })
     );
 
     setGmailEmails(emails);
-
     return emails;
   };
 
@@ -309,83 +246,201 @@ function App() {
     };
   };
 
+  // POC2 and POC3 are independent.
+  // POC2 alone controls Safe/Spam placement.
+  // POC3 alone controls phishing warnings.
   const classifyEmail = async (
-    email: SelectedEmail
+    email: SelectedEmail,
+    bodyText: string
   ): Promise<SelectedEmail> => {
-    try {
-      const fullEmail = await fetchEmailDetails(email);
+    const fullEmail: SelectedEmail = {
+      ...email,
+      body: bodyText,
+      status: "Unclassified",
+      phishingStatus: "Unclassified",
+    };
 
-      const overriddenEmail = applyEmailOverrides(fullEmail);
+    if (!bodyText.trim() && !fullEmail.subject.trim()) {
+      return fullEmail;
+    }
 
-      if (
-        overriddenEmail.status === "Spam" ||
-        overriddenEmail.status === "Phishing"
-      ) {
-        return overriddenEmail;
+    const payload = {
+      subject: fullEmail.subject,
+      sender: fullEmail.address || fullEmail.sender,
+      receiver: "",
+      body: bodyText,
+    };
+
+    const requestDetection = async (endpoint: string) => {
+      const response = await fetch(`${API_BASE}${endpoint}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        throw new Error(`${endpoint} returned HTTP ${response.status}.`);
       }
 
-      const body = fullEmail.body ?? fullEmail.preview;
+      const result = await response.json();
 
-      const [spamResponse, phishingResponse] = await Promise.all([
-        fetch(`${API_BASE}/api/poc2/detect`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            subject: fullEmail.subject,
-            body,
-          }),
-        }),
-
-        fetch(`${API_BASE}/api/poc3/detect`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            subject: fullEmail.subject,
-            sender: fullEmail.address,
-            body,
-          }),
-        }),
-      ]);
-
-      if (!spamResponse.ok || !phishingResponse.ok) {
-        throw new Error("Classification request failed.");
+      if (result?.success === false) {
+        throw new Error(
+          `${endpoint} returned an unsuccessful result: ${
+            result?.message ?? result?.error ?? "Unknown error"
+          }`
+        );
       }
 
-      const spamResult = await spamResponse.json();
-      const phishingResult = await phishingResponse.json();
+      return result;
+    };
 
-      let status: EmailStatus = "Unclassified";
+    const [poc2Outcome, poc3Outcome] = await Promise.allSettled([
+      requestDetection("/api/poc2/detect"),
+      requestDetection("/api/poc3/detect"),
+    ]);
 
-      if (isPhishing(phishingResult)) {
-        status = "Phishing";
-      } else if (isSpam(spamResult)) {
+    // POC2: Spam / Ham. Only this result controls folder placement.
+    let status: EmailStatus = "Unclassified";
+
+    if (poc2Outcome.status === "fulfilled") {
+      const result = poc2Outcome.value;
+
+      const label = String(
+        result?.label ??
+          result?.predicted_label ??
+          result?.classification ??
+          result?.prediction_label ??
+          ""
+      )
+        .trim()
+        .toLowerCase();
+
+      const rawClassId =
+        result?.class_id ??
+        result?.prediction ??
+        result?.predicted_class;
+
+      const classId =
+        rawClassId === undefined || rawClassId === null
+          ? Number.NaN
+          : Number(rawClassId);
+
+      if (["spam", "junk", "1"].includes(label)) {
         status = "Spam";
       } else if (
-        isSafePhishingResult(phishingResult) &&
-        isNonSpamResult(spamResult)
+        [
+          "ham",
+          "legitimate",
+          "ham/legitimate",
+          "not spam",
+          "non-spam",
+          "non spam",
+        ].includes(label)
       ) {
+        status = "Safe";
+      } else if (classId === 1) {
+        status = "Spam";
+      } else if (classId === 0) {
         status = "Safe";
       }
 
-      return applyEmailOverrides({
-        ...fullEmail,
-        status,
-      });
-    } catch (error) {
+      if (status === "Unclassified") {
+        console.error(
+          `POC2 returned an unrecognized classification for ${email.subject}:`,
+          result
+        );
+      }
+    } else {
       console.error(
-        `Classification failed for ${email.subject}:`,
-        error
+        `POC2 failed for ${email.subject}:`,
+        poc2Outcome.reason
       );
-
-      return applyEmailOverrides({
-        ...email,
-        status: "Unclassified",
-      });
     }
+
+    // POC3: Phishing / Legitimate. Never changes POC2 placement.
+    let phishingStatus: PhishingStatus = "Unclassified";
+
+    if (poc3Outcome.status === "fulfilled") {
+      const result = poc3Outcome.value;
+
+      const label = String(
+        result?.label ??
+          result?.predicted_label ??
+          result?.classification ??
+          result?.prediction_label ??
+          ""
+      )
+        .trim()
+        .toLowerCase();
+
+      const rawPrediction =
+        result?.prediction ??
+        result?.class_id ??
+        result?.predicted_class;
+
+      const prediction =
+        rawPrediction === undefined || rawPrediction === null
+          ? Number.NaN
+          : Number(rawPrediction);
+
+      if (
+        [
+          "review",
+          "needs review",
+          "needs_review",
+        ].includes(label)
+      ) {
+        phishingStatus = "Review";
+      } else if (
+        ["phishing", "phish", "malicious"].includes(label)
+      ) {
+        phishingStatus = "Phishing";
+      } else if (
+        [
+          "legitimate",
+          "legit",
+          "safe",
+          "ham",
+          "non-phishing",
+          "non phishing",
+        ].includes(label)
+      ) {
+        phishingStatus = "Legitimate";
+      } else if (
+        !label &&
+        (prediction === 1 ||
+          String(rawPrediction).toLowerCase() === "true")
+      ) {
+        phishingStatus = "Phishing";
+      } else if (
+        !label &&
+        (prediction === 0 ||
+          String(rawPrediction).toLowerCase() === "false")
+      ) {
+        phishingStatus = "Legitimate";
+      }
+
+      if (phishingStatus === "Unclassified") {
+        console.warn(
+          `POC3 did not return a confirmed phishing/legitimate result for ${email.subject}:`,
+          result
+        );
+      }
+    } else {
+      console.error(
+        `POC3 failed for ${email.subject}:`,
+        poc3Outcome.reason
+      );
+    }
+
+    return {
+      ...fullEmail,
+      status,
+      phishingStatus,
+    };
   };
 
   const loadClassifiedEmails = async (): Promise<void> => {
@@ -410,25 +465,49 @@ function App() {
 
     const scanPromise = (async (): Promise<SelectedEmail[]> => {
       const freshEmails = await fetchGmailEmails();
-
       const cachedEmails = readCachedEmails();
+
+      try {
+        const legacyCachesFound = LEGACY_CACHE_KEYS.filter((key) =>
+          localStorage.getItem(key)
+        );
+
+        if (legacyCachesFound.length > 0) {
+          console.info(
+            "Legacy classification caches were found and left untouched. " +
+              "Current results are being generated in the v6 cache:",
+            legacyCachesFound
+          );
+        }
+      } catch (error) {
+        console.warn("Could not inspect legacy classification caches:", error);
+      }
 
       const cachedById = new Map(
         cachedEmails.map((email) => [email.id, email])
       );
 
-      const alreadyClassified = freshEmails
+      const alreadyClassified: SelectedEmail[] = freshEmails
         .filter((email) => cachedById.has(email.id))
-        .map((email) =>
-          applyEmailOverrides({
+        .map((email): SelectedEmail => {
+          const cached = cachedById.get(email.id)!;
+
+          return {
             ...email,
-            ...cachedById.get(email.id)!,
+            ...cached,
             sender: email.sender,
             address: email.address,
             subject: email.subject,
             time: email.time,
             unread: email.unread,
-          })
+            phishingStatus:
+              cached.phishingStatus ?? "Unclassified",
+          };
+        })
+        .filter(
+          (email) =>
+            email.status !== "Unclassified" &&
+            email.phishingStatus !== "Unclassified"
         );
 
       const classifiedIds = new Set(
@@ -439,14 +518,82 @@ function App() {
         (email) => !classifiedIds.has(email.id)
       );
 
-      let results = [...alreadyClassified];
+      let results: SelectedEmail[] = [...alreadyClassified];
 
       setClassifiedEmails(results);
-
       saveCachedEmails(results);
 
       if (emailsToClassify.length > 0) {
-        const batchSize = 5;
+        let bodyMap: Record<string, string> = {};
+
+        try {
+          // The backend accepts up to 251 UIDs per request.
+          // Use 200 per request to stay below that limit.
+          const BODY_FETCH_BATCH_SIZE = 200;
+
+          for (
+            let index = 0;
+            index < emailsToClassify.length;
+            index += BODY_FETCH_BATCH_SIZE
+          ) {
+            const uidBatch = emailsToClassify.slice(
+              index,
+              index + BODY_FETCH_BATCH_SIZE
+            );
+
+            const bodyResponse = await fetch(
+              `${API_BASE}/api/poc1/emails/batch-bodies`,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                  uids: uidBatch.map((email) => email.id),
+                }),
+              }
+            );
+
+            if (!bodyResponse.ok) {
+              throw new Error(
+                `Batch body request failed: HTTP ${bodyResponse.status}.`
+              );
+            }
+
+            const bodyData = await bodyResponse.json();
+
+            if (
+              bodyData?.success !== true ||
+              !bodyData.bodies ||
+              typeof bodyData.bodies !== "object"
+            ) {
+              throw new Error(
+                "Batch body endpoint returned invalid data."
+              );
+            }
+
+            Object.assign(bodyMap, bodyData.bodies);
+
+            console.info(
+              `Retrieved email bodies: ${Math.min(
+                index + BODY_FETCH_BATCH_SIZE,
+                emailsToClassify.length
+              )}/${emailsToClassify.length}`
+            );
+          }
+
+          console.info(
+            `Successfully retrieved ${Object.keys(bodyMap).length} email bodies.`
+          );
+        } catch (error) {
+          console.error(
+            "Batch email body retrieval failed:",
+            error
+          );
+        }
+
+        // Keep the existing POC2/POC3 classification batch size.
+        const batchSize = 10;
 
         for (
           let index = 0;
@@ -458,34 +605,40 @@ function App() {
             index + batchSize
           );
 
-          const batchResults = await Promise.all(
-            batch.map((email) => classifyEmail(email))
+          const batchResults: SelectedEmail[] = await Promise.all(
+            batch.map((email) =>
+              classifyEmail(email, String(bodyMap[email.id] ?? ""))
+            )
           );
 
           results = [...results, ...batchResults];
 
+          // Only metadata is persisted by saveCachedEmails().
           saveCachedEmails(results);
           setClassifiedEmails([...results]);
         }
       }
 
       const freshIds = new Set(freshEmails.map((email) => email.id));
-
-      results = results
-        .filter((email) => freshIds.has(email.id))
-        .map(applyEmailOverrides);
+      results = results.filter((email) => freshIds.has(email.id));
 
       saveCachedEmails(results);
       setClassifiedEmails(results);
       setHasLoadedEmails(true);
 
       try {
+        // Store short previews in scan history, never full email bodies.
         localStorage.setItem(
           "smartmail_scan_results",
           JSON.stringify(
             results.map((email) => ({
               email_id: email.id,
-              scanned: email.status !== "Unclassified",
+              scanned:
+                email.status !== "Unclassified" ||
+                email.phishingStatus !== "Unclassified",
+              phishing_status:
+                email.phishingStatus ?? "Unclassified",
+              is_phishing: email.phishingStatus === "Phishing",
               threat:
                 email.status === "Unclassified"
                   ? null
@@ -495,7 +648,7 @@ function App() {
                       subject: email.subject,
                       type: email.status,
                       email: email.address,
-                      body: email.body ?? email.preview,
+                      body: String(email.preview ?? "").slice(0, 300),
                       time: email.time,
                     },
             }))
@@ -516,7 +669,6 @@ function App() {
       setHasLoadedEmails(true);
     } catch (error) {
       console.error("Dashboard email loading failed:", error);
-
       setEmailError(
         error instanceof Error
           ? error.message
@@ -548,7 +700,6 @@ function App() {
     }
   };
 
-  // Shared refresh action for all application pages.
   const handleGlobalRefresh = () => {
     if (page === "Notifications") {
       void loadNotifications();
@@ -569,16 +720,10 @@ function App() {
       });
     };
 
-    window.addEventListener(
-      "smartmail-login-success",
-      handleLoginSuccess
-    );
+    window.addEventListener("smartmail-login-success", handleLoginSuccess);
 
     return () => {
-      window.removeEventListener(
-        "smartmail-login-success",
-        handleLoginSuccess
-      );
+      window.removeEventListener("smartmail-login-success", handleLoginSuccess);
     };
   }, []);
 
@@ -624,7 +769,7 @@ function App() {
   };
 
   const openRecentEmail = (email: SelectedEmail) => {
-    setSelectedRecentEmail(applyEmailOverrides(email));
+    setSelectedRecentEmail(email);
     setPage("RecentEmail");
     setShowAccountMenu(false);
   };
@@ -634,13 +779,13 @@ function App() {
   ): Promise<SelectedEmail> => {
     const fullEmail = await fetchEmailDetails(email);
 
-    const correctedEmail = applyEmailOverrides({
+    const correctedEmail: SelectedEmail = {
       ...fullEmail,
       status: email.status,
-    });
+      phishingStatus: email.phishingStatus ?? "Unclassified",
+    };
 
     setSelectedRecentEmail(correctedEmail);
-
     return correctedEmail;
   };
 
@@ -672,19 +817,11 @@ function App() {
       setShowAccountMenu(false);
     };
 
-    window.addEventListener(
-      "open-notifications",
-      handleOpenNotifications
-    );
-
+    window.addEventListener("open-notifications", handleOpenNotifications);
     window.addEventListener("open-profile", handleOpenProfile);
 
     return () => {
-      window.removeEventListener(
-        "open-notifications",
-        handleOpenNotifications
-      );
-
+      window.removeEventListener("open-notifications", handleOpenNotifications);
       window.removeEventListener("open-profile", handleOpenProfile);
     };
   }, []);
@@ -701,20 +838,16 @@ function App() {
 
   const getFilteredEmails = () => {
     if (dashboardView === "Safe Emails") {
-      return classifiedEmails.filter(
-        (email) => email.status === "Safe"
-      );
+      return classifiedEmails.filter((email) => email.status === "Safe");
     }
 
     if (dashboardView === "Spam Emails") {
-      return classifiedEmails.filter(
-        (email) => email.status === "Spam"
-      );
+      return classifiedEmails.filter((email) => email.status === "Spam");
     }
 
     if (dashboardView === "Phishing Emails") {
       return classifiedEmails.filter(
-        (email) => email.status === "Phishing"
+        (email) => email.phishingStatus === "Phishing"
       );
     }
 
@@ -734,7 +867,7 @@ function App() {
   ).length;
 
   const phishingCount = classifiedEmails.filter(
-    (email) => email.status === "Phishing"
+    (email) => email.phishingStatus === "Phishing"
   ).length;
 
   const renderSidebar = (activePage: string) => (
@@ -743,7 +876,6 @@ function App() {
         <div className="brand-icon">
           <ShieldCheck size={22} />
         </div>
-
         <div className="brand-text">
           <h2>PhishSense</h2>
           <span>SECURITY</span>
@@ -752,99 +884,69 @@ function App() {
 
       <nav className="sidebar-nav">
         <div
-          className={
-            "nav-item " +
-            (activePage === "Dashboard" ? "active" : "")
-          }
+          className={"nav-item " + (activePage === "Dashboard" ? "active" : "")}
           onClick={goDashboard}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) =>
-            handleNavKeyDown(event, goDashboard)
-          }
+          onKeyDown={(event) => handleNavKeyDown(event, goDashboard)}
         >
           <LayoutDashboard size={18} />
           <span>Dashboard</span>
         </div>
 
         <div
-          className={
-            "nav-item " +
-            (activePage === "Inbox" ? "active" : "")
-          }
+          className={"nav-item " + (activePage === "Inbox" ? "active" : "")}
           onClick={openInbox}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) =>
-            handleNavKeyDown(event, openInbox)
-          }
+          onKeyDown={(event) => handleNavKeyDown(event, openInbox)}
         >
           <InboxIcon size={18} />
           <span>Inbox</span>
         </div>
 
         <div
-          className={
-            "nav-item " +
-            (activePage === "EmailDetection" ? "active" : "")
-          }
+          className={"nav-item " + (activePage === "EmailDetection" ? "active" : "")}
           onClick={openEmailDetection}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) =>
-            handleNavKeyDown(event, openEmailDetection)
-          }
+          onKeyDown={(event) => handleNavKeyDown(event, openEmailDetection)}
         >
           <ShieldCheck size={18} />
           <span>Email Detection</span>
         </div>
 
         <div
-          className={
-            "nav-item " +
-            (activePage === "Categories" ? "active" : "")
-          }
+          className={"nav-item " + (activePage === "Categories" ? "active" : "")}
           onClick={openCategories}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) =>
-            handleNavKeyDown(event, openCategories)
-          }
+          onKeyDown={(event) => handleNavKeyDown(event, openCategories)}
         >
           <FolderOpen size={18} />
           <span>Categories</span>
         </div>
 
         <div
-          className={
-            "nav-item " +
-            (activePage === "SpamPhishing" ? "active" : "")
-          }
+          className={"nav-item " + (activePage === "SpamPhishing" ? "active" : "")}
           onClick={openSpamPhishing}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) =>
-            handleNavKeyDown(event, openSpamPhishing)
-          }
+          onKeyDown={(event) => handleNavKeyDown(event, openSpamPhishing)}
         >
           <ShieldAlert size={18} />
           <span>Spam / Phishing</span>
         </div>
 
         <div
-          className={
-            "nav-item " +
-            (activePage === "Settings" ? "active" : "")
-          }
+          className={"nav-item " + (activePage === "Settings" ? "active" : "")}
           onClick={openSettings}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) =>
-            handleNavKeyDown(event, openSettings)
-          }
+          onKeyDown={(event) => handleNavKeyDown(event, openSettings)}
         >
           <Settings size={18} />
-          <span>Settings</span>
+          <span>PhishSense Settings</span>
         </div>
       </nav>
 
@@ -853,18 +955,15 @@ function App() {
           <ShieldCheck size={15} />
           <span>AI THREAT ENGINE</span>
         </div>
-
         <div className="engine-status">
           <span className="online-dot"></span>
           <span>Monitoring emails</span>
         </div>
-
         <div className="online-status">● ENGINE ONLINE</div>
       </div>
     </aside>
   );
 
-  // Shared top bar with one global purple Refresh button.
   const renderTopBar = (title: string) => (
     <header className="top-bar">
       <div className="page-title">
@@ -911,7 +1010,6 @@ function App() {
           type="button"
         >
           <Bell size={18} />
-
           {unreadCount > 0 && (
             <span className="notification-count">
               {unreadCount > 99 ? "99+" : unreadCount}
@@ -922,14 +1020,11 @@ function App() {
         <div style={{ position: "relative" }}>
           <button
             className="profile"
-            onClick={() =>
-              setShowAccountMenu((previous) => !previous)
-            }
+            onClick={() => setShowAccountMenu((previous) => !previous)}
             title="Open account menu"
             type="button"
           >
             <div className="profile-avatar">MA</div>
-
             <div className="profile-info">
               <strong>Maryam Arif</strong>
               <span>Admin</span>
@@ -953,15 +1048,9 @@ function App() {
               }}
             >
               <div style={{ padding: "10px 12px" }}>
-                <strong
-                  style={{
-                    display: "block",
-                    fontSize: "14px",
-                  }}
-                >
+                <strong style={{ display: "block", fontSize: "14px" }}>
                   Maryam Arif
                 </strong>
-
                 <span
                   style={{
                     fontSize: "12px",
@@ -1005,19 +1094,14 @@ function App() {
     return <LoginApp />;
   }
 
-  // Notifications page.
   if (page === "Notifications") {
     return (
       <div className="app">
         {renderSidebar("Dashboard")}
-
         <main className="main-content">
           {renderTopBar("Notifications")}
 
-          <section
-            className="dashboard-detail-page"
-            style={{ padding: "28px" }}
-          >
+          <section className="dashboard-detail-page" style={{ padding: "28px" }}>
             <div
               className="dashboard-detail-card"
               style={{ width: "100%", maxWidth: "none" }}
@@ -1058,10 +1142,7 @@ function App() {
                 }}
               >
                 <div>
-                  <h1 style={{ marginBottom: "6px" }}>
-                    Recent Emails
-                  </h1>
-
+                  <h1 style={{ marginBottom: "6px" }}>Recent Emails</h1>
                   <p style={{ margin: 0 }}>
                     Messages from your connected Gmail inbox
                   </p>
@@ -1076,9 +1157,7 @@ function App() {
               )}
 
               {notificationError && (
-                <p style={{ color: "#dc2626" }}>
-                  {notificationError}
-                </p>
+                <p style={{ color: "#dc2626" }}>{notificationError}</p>
               )}
 
               {!isLoadingNotifications &&
@@ -1098,13 +1177,11 @@ function App() {
                     <div className="email-avatar">
                       <Mail size={17} />
                     </div>
-
                     <div className="email-content">
                       <strong>{email.sender}</strong>
                       <span>{email.subject}</span>
                       <small>{email.preview}</small>
                     </div>
-
                     <div
                       className={
                         "email-status " +
@@ -1112,33 +1189,40 @@ function App() {
                           ? "safe-status"
                           : email.status === "Spam"
                             ? "spam-status"
-                            : email.status === "Phishing"
-                              ? "phishing-status"
-                              : "")
+                            : "")
                       }
                     >
-                      {email.status === "Safe" && (
-                        <ShieldCheck size={12} />
-                      )}
-
-                      {email.status === "Spam" && (
-                        <Ban size={12} />
-                      )}
-
-                      {email.status === "Phishing" && (
-                        <AlertTriangle size={12} />
-                      )}
-
+                      {email.status === "Safe" && <ShieldCheck size={12} />}
+                      {email.status === "Spam" && <Ban size={12} />}
                       {email.status}
                     </div>
-
-                    <div className="email-time">
-                      {email.time}
-                    </div>
-
-                    {email.unread && (
-                      <span className="online-dot"></span>
+                    {email.phishingStatus === "Phishing" && (
+                      <span
+                        style={{
+                          color: "#dc2626",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          marginLeft: "8px",
+                        }}
+                      >
+                        <AlertTriangle
+                          size={13}
+                          style={{
+                            display: "inline",
+                            verticalAlign: "middle",
+                            marginRight: "4px",
+                          }}
+                        />
+                        Phishing warning
+                      </span>
                     )}
+                    {email.phishingStatus === "Review" && (
+                      <span style={{ color: "#b45309", fontSize: "12px", fontWeight: 700, marginLeft: "8px" }}>
+                        Review recommended
+                      </span>
+                    )}
+                    <div className="email-time">{email.time}</div>
+                    {email.unread && <span className="online-dot"></span>}
                   </button>
                 ))}
 
@@ -1158,7 +1242,6 @@ function App() {
     return (
       <div className="app">
         {renderSidebar("Dashboard")}
-
         <main className="main-content">
           {renderTopBar("Email Details")}
 
@@ -1186,12 +1269,10 @@ function App() {
                 <div className="detail-avatar">
                   {selectedRecentEmail.sender.charAt(0)}
                 </div>
-
                 <div className="detail-sender">
                   <h2>{selectedRecentEmail.sender}</h2>
                   <span>{selectedRecentEmail.address}</span>
                 </div>
-
                 <span
                   className={
                     "inbox-status " +
@@ -1201,15 +1282,9 @@ function App() {
                   {selectedRecentEmail.status === "Safe" && (
                     <ShieldCheck size={13} />
                   )}
-
                   {selectedRecentEmail.status === "Spam" && (
                     <Ban size={13} />
                   )}
-
-                  {selectedRecentEmail.status === "Phishing" && (
-                    <AlertTriangle size={13} />
-                  )}
-
                   {selectedRecentEmail.status}
                 </span>
               </div>
@@ -1217,15 +1292,70 @@ function App() {
               <div className="email-detail-content">
                 <h2>{selectedRecentEmail.subject}</h2>
 
-                <p className="detail-time">
-                  {selectedRecentEmail.time}
-                </p>
+                {selectedRecentEmail.phishingStatus === "Phishing" && (
+                  <div
+                    role="alert"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "10px",
+                      padding: "13px 16px",
+                      margin: "14px 0",
+                      border: "1px solid #fecaca",
+                      borderRadius: "10px",
+                      background: "#fef2f2",
+                      color: "#b91c1c",
+                      fontSize: "14px",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <AlertTriangle size={19} />
+                    POC3 Security Warning: Potential phishing email detected.
+                  </div>
+                )}
 
+                {selectedRecentEmail.phishingStatus === "Review" && (
+                  <div
+                    role="status"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "10px",
+                      padding: "13px 16px",
+                      margin: "14px 0",
+                      border: "1px solid #fcd34d",
+                      borderRadius: "10px",
+                      background: "#fffbeb",
+                      color: "#92400e",
+                      fontSize: "14px",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <AlertTriangle size={19} />
+                    POC3: Manual review recommended. Verify the sender and email details.
+                  </div>
+                )}
+                {selectedRecentEmail.phishingStatus === "Legitimate" && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      margin: "12px 0",
+                      color: "#15803d",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <ShieldCheck size={16} />
+                    POC3: No phishing warning detected.
+                  </div>
+                )}
+
+                <p className="detail-time">{selectedRecentEmail.time}</p>
                 <div className="detail-divider"></div>
-
                 <p className="detail-body">
-                  {selectedRecentEmail.body ??
-                    selectedRecentEmail.preview}
+                  {selectedRecentEmail.body ?? selectedRecentEmail.preview}
                 </p>
               </div>
             </div>
@@ -1239,7 +1369,6 @@ function App() {
     return (
       <div className="app">
         {renderSidebar("EmailDetection")}
-
         <main className="main-content">
           {renderTopBar("Email Detection")}
           <EmailDetection onOpenLogin={() => setPage("Login")} />
@@ -1252,7 +1381,6 @@ function App() {
     return (
       <div className="app">
         {renderSidebar("Categories")}
-
         <main className="main-content">
           {renderTopBar("Categories")}
           <Categories />
@@ -1265,7 +1393,6 @@ function App() {
     return (
       <div className="app">
         {renderSidebar("SpamPhishing")}
-
         <main className="main-content">
           {renderTopBar("Spam / Phishing")}
           <SpamPhishing />
@@ -1278,10 +1405,8 @@ function App() {
     return (
       <div className="app">
         {renderSidebar("Settings")}
-
         <main className="main-content">
-          {renderTopBar("Settings")}
-
+          {renderTopBar("PhishSense Settings")}
           <SettingsPage
             onSignOut={() => setPage("Login")}
             isDarkMode={isDarkMode}
@@ -1298,10 +1423,8 @@ function App() {
     return (
       <div className="app">
         {renderSidebar("Inbox")}
-
         <main className="main-content">
           {renderTopBar("Inbox")}
-
           <Inbox
             emails={classifiedEmails}
             loading={isLoadingEmails}
@@ -1322,9 +1445,7 @@ function App() {
 
       <main className="main-content">
         {renderTopBar(
-          dashboardView === "Dashboard"
-            ? "Dashboard"
-            : dashboardView
+          dashboardView === "Dashboard" ? "Dashboard" : dashboardView
         )}
 
         {dashboardView === "Dashboard" && (
@@ -1336,7 +1457,6 @@ function App() {
                   Here's what's happening with your email security today.
                 </p>
               </div>
-
               <button
                 className="check-email-btn"
                 onClick={openInbox}
@@ -1359,12 +1479,8 @@ function App() {
                   </div>
                   <span className="stat-label">TOTAL EMAILS</span>
                 </div>
-
                 <h2>{gmailEmails.length}</h2>
-
-                <p className="stat-description">
-                  Emails in Gmail inbox
-                </p>
+                <p className="stat-description">Emails in Gmail inbox</p>
               </button>
 
               <button
@@ -1378,12 +1494,8 @@ function App() {
                   </div>
                   <span className="stat-label">SAFE EMAILS</span>
                 </div>
-
                 <h2>{safeCount}</h2>
-
-                <p className="stat-description">
-                  Safe messages detected
-                </p>
+                <p className="stat-description">Safe messages detected</p>
               </button>
 
               <button
@@ -1397,12 +1509,8 @@ function App() {
                   </div>
                   <span className="stat-label">SPAM EMAILS</span>
                 </div>
-
                 <h2>{spamCount}</h2>
-
-                <p className="stat-description">
-                  Spam messages detected
-                </p>
+                <p className="stat-description">Spam messages detected</p>
               </button>
 
               <button
@@ -1416,11 +1524,9 @@ function App() {
                   </div>
                   <span className="stat-label">PHISHING EMAILS</span>
                 </div>
-
                 <h2>{phishingCount}</h2>
-
                 <p className="stat-description">
-                  Threats detected by AI
+                  Phishing messages detected
                 </p>
               </button>
             </section>
@@ -1431,7 +1537,6 @@ function App() {
                   <h2>Recent Emails</h2>
                   <p>Latest messages from your Gmail inbox</p>
                 </div>
-
                 <button
                   className="view-all-btn"
                   onClick={loadNotifications}
@@ -1451,26 +1556,29 @@ function App() {
                     <button
                       className="email-item"
                       key={email.id}
-                      onClick={() =>
-                        openRecentEmail(classified ?? email)
-                      }
+                      onClick={() => openRecentEmail(classified ?? email)}
                       type="button"
                     >
                       <div className="email-avatar">
                         <Mail size={17} />
                       </div>
-
                       <div className="email-content">
                         <strong>{email.sender}</strong>
                         <span>{email.subject}</span>
                       </div>
-
                       {classified && (
                         <span className="email-time">
                           {classified.status}
+                          {classified.phishingStatus === "Phishing"
+                            ? " · Phishing warning"
+                            : ""}
                         </span>
                       )}
-
+                      {email.phishingStatus === "Review" && (
+                        <span style={{ color: "#b45309", fontSize: "12px", fontWeight: 700, marginLeft: "8px" }}>
+                          Review recommended
+                        </span>
+                      )}
                       <div className="email-time">{email.time}</div>
                     </button>
                   );
@@ -1478,8 +1586,8 @@ function App() {
 
                 {gmailEmails.length === 0 && (
                   <p>
-                    No Gmail messages loaded yet. Open Inbox or
-                    Notifications to load emails.
+                    No Gmail messages loaded yet. Open Inbox or Notifications
+                    to load emails.
                   </p>
                 )}
               </div>
@@ -1490,7 +1598,7 @@ function App() {
                 <div className="section-header">
                   <div>
                     <h2>Threat Overview</h2>
-                    <p>Based on saved email classifications</p>
+                    <p>Based on POC2 spam/ham classifications</p>
                   </div>
                 </div>
 
@@ -1508,44 +1616,26 @@ function App() {
                       className: "spam-progress",
                       dot: "spam-dot",
                     },
-                    {
-                      name: "Phishing",
-                      status: "Phishing",
-                      className: "phishing-progress",
-                      dot: "phishing-dot",
-                    },
                   ].map((item) => {
                     const count = classifiedEmails.filter(
                       (email) => email.status === item.status
                     ).length;
-
-                    const total = classifiedEmails.filter(
-                      (email) => email.status !== "Unclassified"
-                    ).length;
-
+                    const total = classifiedEmails.length;
                     const percentage =
-                      total > 0
-                        ? Math.round((count / total) * 100)
-                        : 0;
+                      total > 0 ? Math.round((count / total) * 100) : 0;
 
                     return (
                       <div className="threat-row" key={item.status}>
                         <div className="threat-info">
                           <span className="threat-name">
-                            <span
-                              className={"threat-dot " + item.dot}
-                            ></span>
+                            <span className={"threat-dot " + item.dot}></span>
                             {item.name}
                           </span>
-
                           <strong>{percentage}%</strong>
                         </div>
-
                         <div className="progress-track">
                           <div
-                            className={
-                              "progress-fill " + item.className
-                            }
+                            className={"progress-fill " + item.className}
                             style={{ width: percentage + "%" }}
                           ></div>
                         </div>
@@ -1560,39 +1650,33 @@ function App() {
               <div className="ai-engine-icon">
                 <ShieldAlert size={25} />
               </div>
-
               <div className="ai-engine-content">
                 <span className="ai-small-title">POWERED BY AI</span>
                 <h2>PhishShield AI Engine</h2>
-
                 <p>
-                  Emails are analyzed using the existing machine learning
-                  spam detection and phishing detection models.
+                  Gmail messages are analyzed using the existing machine
+                  learning spam detection model and independent phishing
+                  detection model.
                 </p>
-
                 <div className="ai-features">
                   <span>
                     <Languages size={13} />
                     Language Detection
                   </span>
-
                   <span>
                     <Activity size={13} />
                     NLP Analysis
                   </span>
-
                   <span>
                     <ShieldCheck size={13} />
                     ML Classification
                   </span>
-
                   <span>
                     <AlertTriangle size={13} />
                     Risk Scoring
                   </span>
                 </div>
               </div>
-
               <div className="ai-active">
                 <span className="online-dot"></span>
                 <strong>ACTIVE</strong>
@@ -1633,16 +1717,13 @@ function App() {
               </div>
 
               {dashboardView === "Total Emails" && (
-                <p>
-                  {gmailEmails.length} emails received from Gmail.
-                </p>
+                <p>{gmailEmails.length} emails received from Gmail.</p>
               )}
 
               {isLoadingEmails && (
                 <p>
                   <Loader2 size={17} />
-                  Checking for new emails and classifying only new
-                  messages...
+                  Checking for new emails and classifying only new messages...
                 </p>
               )}
 
@@ -1663,9 +1744,7 @@ function App() {
                 !emailError &&
                 hasLoadedEmails &&
                 filteredEmails.length === 0 && (
-                  <p>
-                    No emails were classified into this category.
-                  </p>
+                  <p>No emails were classified into this category.</p>
                 )}
 
               <div className="email-list">
@@ -1679,13 +1758,11 @@ function App() {
                     <div className="email-avatar">
                       <Mail size={17} />
                     </div>
-
                     <div className="email-content">
                       <strong>{email.sender}</strong>
                       <span>{email.subject}</span>
                       <small>{email.preview}</small>
                     </div>
-
                     <div
                       className={
                         "email-status " +
@@ -1693,26 +1770,37 @@ function App() {
                           ? "safe-status"
                           : email.status === "Spam"
                             ? "spam-status"
-                            : email.status === "Phishing"
-                              ? "phishing-status"
-                              : "")
+                            : "")
                       }
                     >
-                      {email.status === "Safe" && (
-                        <ShieldCheck size={12} />
-                      )}
-
-                      {email.status === "Spam" && (
-                        <Ban size={12} />
-                      )}
-
-                      {email.status === "Phishing" && (
-                        <AlertTriangle size={12} />
-                      )}
-
+                      {email.status === "Safe" && <ShieldCheck size={12} />}
+                      {email.status === "Spam" && <Ban size={12} />}
                       {email.status}
                     </div>
-
+                    {email.phishingStatus === "Phishing" && (
+                      <span
+                        style={{
+                          color: "#dc2626",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                        }}
+                      >
+                        <AlertTriangle
+                          size={13}
+                          style={{
+                            display: "inline",
+                            verticalAlign: "middle",
+                            marginRight: "4px",
+                          }}
+                        />
+                        Phishing warning
+                      </span>
+                    )}
+                    {email.phishingStatus === "Review" && (
+                      <span style={{ color: "#b45309", fontSize: "12px", fontWeight: 700, marginLeft: "8px" }}>
+                        Review recommended
+                      </span>
+                    )}
                     <div className="email-time">{email.time}</div>
                   </button>
                 ))}

@@ -1,4 +1,4 @@
-
+﻿
 import os
 import re
 import json
@@ -21,9 +21,19 @@ from flask_cors import CORS
 from poc1_email_status import (
     fetch_read_unread_emails,
     fetch_email_content,
+    fetch_email_bodies_by_uid,
 )
 from email_flooding_poc import analyze_email_flooding
+from poc3_transaction_review import review_transaction_email
 from auth_api import init_auth, get_current_user
+
+# POC2 - Frozen selected Spam/Ham model adapter.
+from src.pages.poc2_selected_model import (
+    POC2ModelError,
+    load_selected_model,
+    predict_poc2_email,
+    unavailable_poc2_result,
+)
 
 
 # ---------------------------------------------------------
@@ -62,7 +72,7 @@ CORS(
     },
 )
 
-# Keep the existing authentication and passkey setup.
+# Keep existing authentication and passkey setup.
 init_auth(app)
 
 logging.basicConfig(level=logging.INFO)
@@ -73,10 +83,6 @@ logger = logging.getLogger("SmartMail")
 # MODEL PATHS
 # ---------------------------------------------------------
 
-SPAM_MODEL_PATH = os.path.join(
-    BASE_DIR, "src", "pages", "spam_classifier.pkl"
-)
-
 PHISHING_MODEL_PATH = os.path.join(
     BASE_DIR, "src", "pages", "phishing_detector.pkl"
 )
@@ -85,13 +91,37 @@ CATEGORIZATION_MODEL_PATH = os.path.join(
     BASE_DIR, "src", "pages", "email_categorization_model.pkl"
 )
 
-spam_bundle = None
 phishing_bundle = None
 categorization_bundle = None
 
 poc4_cache = {
     "emails": None,
 }
+
+
+# ---------------------------------------------------------
+# POC2 MODEL STATUS
+# ---------------------------------------------------------
+
+# Load and validate the exact selected POC2 model once at
+# backend startup. The adapter checks its SHA-256 hash.
+# This does not train or modify the model.
+
+poc2_model_loaded = False
+poc2_model_error = None
+
+try:
+    load_selected_model()
+    poc2_model_loaded = True
+    logger.info(
+        "POC2: Exact selected Spam/Ham model loaded and validated."
+    )
+
+except POC2ModelError as exc:
+    poc2_model_error = str(exc)
+    logger.exception(
+        "POC2: Selected model could not be loaded or validated."
+    )
 
 
 # ---------------------------------------------------------
@@ -111,9 +141,6 @@ def load_model(path):
     except Exception:
         logger.exception("Could not load model: %s", path)
         return None
-
-
-spam_bundle = load_model(SPAM_MODEL_PATH)
 phishing_bundle = load_model(PHISHING_MODEL_PATH)
 categorization_bundle = load_model(CATEGORIZATION_MODEL_PATH)
 
@@ -142,6 +169,25 @@ def get_request_text(data, *keys):
 
         if value is not None and str(value).strip():
             return str(value).strip()
+
+    return ""
+
+
+def get_request_value(data, *keys):
+    """Return the first non-empty supplied value without coercion."""
+    for key in keys:
+        value = data.get(key)
+
+        if value is None:
+            continue
+
+        if isinstance(value, str):
+            if value.strip():
+                return value
+
+        else:
+            # Let the POC2 adapter reject invalid non-text values.
+            return value
 
     return ""
 
@@ -328,6 +374,8 @@ def mail_connection():
     return conn
 
 
+# Supports both dictionary and sqlite3.Row user objects.
+
 def authenticated_mail_user():
     try:
         user = get_current_user()
@@ -335,7 +383,10 @@ def authenticated_mail_user():
         if not user:
             return None
 
-        user_id = user.get("user_id")
+        if isinstance(user, dict):
+            user_id = user.get("user_id")
+        else:
+            user_id = user["user_id"]
 
         if user_id is None:
             return None
@@ -520,8 +571,6 @@ def save_mail_draft():
                 ))
 
             else:
-                # A supplied ID belonging to another user
-                # is never overwritten.
                 draft_id = str(uuid.uuid4())
 
                 conn.execute("""
@@ -672,16 +721,33 @@ def send_mail():
         message["Subject"] = subject
         message.set_content(body)
 
-        # The message is sent through the connected Gmail account.
+        logger.info("Starting Gmail SMTP connection.")
+        logger.info("SMTP sender configured: %s", bool(sender))
+        logger.info(
+            "SMTP password configured: %s",
+            bool(app_password),
+        )
+        logger.info(
+            "SMTP password length: %s",
+            len(app_password),
+        )
+
         with smtplib.SMTP_SSL(
             "smtp.gmail.com",
             465,
             timeout=30,
         ) as smtp:
+
+            logger.info("SMTP connection established.")
+
             smtp.login(sender, app_password)
+
+            logger.info("SMTP authentication successful.")
+
             smtp.send_message(message)
 
-        # Delete the associated draft only after sending succeeds.
+            logger.info("SMTP message submitted successfully.")
+
         if draft_id:
             with mail_connection() as conn:
                 conn.execute("""
@@ -699,12 +765,25 @@ def send_mail():
             "message": "Email sent successfully.",
         })
 
-    except smtplib.SMTPAuthenticationError:
-        logger.exception("Gmail SMTP authentication failed")
+    except smtplib.SMTPAuthenticationError as exc:
+        logger.error(
+            "Gmail SMTP authentication rejected. Code: %s",
+            getattr(exc, "smtp_code", "unknown"),
+        )
 
         return error_response(
             "Gmail could not authenticate the connected account. "
             "Check the backend Gmail configuration.",
+            502,
+        )
+
+    except smtplib.SMTPServerDisconnected:
+        logger.exception(
+            "Gmail SMTP server disconnected during sending."
+        )
+
+        return error_response(
+            "Gmail disconnected during the sending process.",
             502,
         )
 
@@ -732,7 +811,7 @@ def home():
         "message": "SmartMail Security API is running",
         "pocs": [
             "POC 1 - Email Read and Unread",
-            "POC 2 - Spam and Non-Spam Detection",
+            "POC 2 - Spam and Ham Detection",
             "POC 3 - Phishing Detection",
             "POC 4 - Email Categorization",
             "POC 6 - Email Flooding Detection",
@@ -745,7 +824,7 @@ def health():
     return jsonify({
         "success": True,
         "backend": "running",
-        "poc2_model_loaded": spam_bundle is not None,
+        "poc2_model_loaded": poc2_model_loaded,
         "poc3_model_loaded": phishing_bundle is not None,
         "poc4_model_loaded": categorization_bundle is not None,
         "poc6_available": callable(analyze_email_flooding),
@@ -756,7 +835,7 @@ def health():
 # POC 1 - LIVE GMAIL EMAIL READ AND UNREAD
 # ---------------------------------------------------------
 
-INBOX_DISPLAY_LIMIT = 251
+# No global Inbox display limit. All fetched Gmail headers are returned.
 
 
 @app.route("/api/poc1/emails", methods=["GET"])
@@ -773,7 +852,7 @@ def get_poc1_emails():
 
         emails = []
 
-        for item in live_emails[:INBOX_DISPLAY_LIMIT]:
+        for item in live_emails:
 
             if not isinstance(item, dict):
                 continue
@@ -857,6 +936,56 @@ def get_poc1_emails():
         )
 
 
+
+@app.route("/api/poc1/emails/batch-bodies", methods=["POST"])
+def get_poc1_email_bodies_batch():
+    try:
+        payload = request.get_json(silent=True) or {}
+        requested_uids = payload.get("uids", [])
+
+        if not isinstance(requested_uids, list):
+            return error_response("UIDs must be provided as a list.", 400)
+
+        uids = list(dict.fromkeys(
+            str(uid).strip()
+            for uid in requested_uids
+            if str(uid).strip().isdigit()
+        ))
+
+        if not uids:
+            return error_response("No valid email UIDs supplied.", 400)
+
+        if len(uids) > 251:
+            return error_response("Too many email UIDs supplied.", 400)
+
+        logger.info(
+            "POC1: Starting batch body retrieval for %s emails.",
+            len(uids),
+        )
+
+        bodies = fetch_email_bodies_by_uid(uids)
+
+        if not isinstance(bodies, dict):
+            raise RuntimeError("Batch body retrieval returned invalid data.")
+
+        logger.info(
+            "POC1: Retrieved %s of %s email bodies.",
+            len(bodies),
+            len(uids),
+        )
+
+        return jsonify({
+            "success": True,
+            "count": len(bodies),
+            "requested_count": len(uids),
+            "bodies": bodies,
+        })
+
+    except Exception:
+        logger.exception("POC1 batch email body retrieval failed")
+        return error_response("Could not retrieve email bodies.", 503)
+
+
 @app.route("/api/poc1/emails/<email_id>", methods=["GET"])
 def get_poc1_email_content(email_id):
     try:
@@ -877,33 +1006,21 @@ def get_poc1_email_content(email_id):
 
 
 # ---------------------------------------------------------
-# POC 2 - SPAM AND NON-SPAM DETECTION
+# POC 2 - SELECTED FROZEN SPAM/HAM MODEL
 # ---------------------------------------------------------
 
 @app.route("/api/poc2/detect", methods=["POST"])
-def detect_spam():
+def detect_spam_ham():
     try:
-        if spam_bundle is None:
-            return error_response(
-                "Spam detection model could not be loaded. "
-                "Check src/pages/spam_classifier.pkl.",
-                503,
-            )
-
-        if not isinstance(spam_bundle, dict):
-            return error_response(
-                "The spam model bundle must contain a vectorizer and model.",
-                500,
-            )
-
-        vectorizer = spam_bundle.get("vectorizer")
-        model = spam_bundle.get("model")
-
-        if vectorizer is None or model is None:
-            return error_response(
-                "The spam model bundle is missing its vectorizer or model.",
-                500,
-            )
+        if not poc2_model_loaded:
+            return jsonify({
+                "success": False,
+                "error": (
+                    "The selected POC2 Spam/Ham model is unavailable. "
+                    "Check the model file and SHA-256 validation."
+                ),
+                "result": unavailable_poc2_result(),
+            }), 503
 
         data = request.get_json(silent=True)
 
@@ -913,89 +1030,70 @@ def detect_spam():
                 400,
             )
 
-        subject = clean_text(get_request_text(data, "subject"))
-
-        body = clean_text(
-            get_request_text(
-                data, "body", "text", "content", "email"
-            )
+        subject = get_request_value(
+            data,
+            "subject",
         )
 
-        if not subject and not body:
-            return error_response(
-                "Provide an email subject or body.",
-                400,
-            )
-
-        email_text = " ".join(
-            part for part in (subject, body) if part
+        body = get_request_value(
+            data,
+            "body",
+            "email",
+            "text",
+            "content",
         )
 
-        features = vectorizer.transform([email_text])
-        raw_prediction = model.predict(features)[0]
+        sender = get_request_value(
+            data,
+            "sender",
+            "address",
+            "from",
+        )
 
-        prediction_text = str(raw_prediction).strip()
-        normalized = prediction_text.lower().replace("_", "-")
+        receiver = get_request_value(
+            data,
+            "receiver",
+            "to",
+            "receiver_email",
+        )
 
-        if normalized in {"spam", "1", "true"}:
-            label = "Spam"
-
-        elif normalized in {
-            "non-spam",
-            "nonspam",
-            "not spam",
-            "ham",
-            "0",
-            "false",
-            "legitimate",
-            "legit",
-        }:
-            label = "Non-Spam"
-
-        else:
-            return error_response(
-                "The spam model returned an unrecognized prediction label.",
-                500,
-            )
-
-        decision_score = None
-        review_required = False
-
-        if hasattr(model, "decision_function"):
-            scores = np.asarray(
-                model.decision_function(features)
-            ).reshape(-1)
-
-            if len(scores):
-                decision_score = float(scores[0])
-
-                if -0.20 <= decision_score <= 0.20:
-                    label = "Review"
-                    review_required = True
+        # The adapter validates input types, limits field lengths,
+        # builds the exact training text layout and performs prediction.
+        result = predict_poc2_email(
+            subject=subject,
+            body=body,
+            sender=sender,
+            receiver=receiver,
+        )
 
         return jsonify({
             "success": True,
             "poc": 2,
-            "prediction": prediction_text,
-            "label": label,
-            "subject": subject,
-            "decision_score": (
-                round(decision_score, 6)
-                if decision_score is not None
-                else None
-            ),
-            "review_required": review_required,
-            "message": (
-                "Borderline result: review the email before "
-                "deciding whether it is spam."
-                if review_required
-                else "Email classified successfully."
-            ),
+            "name": "Spam and Ham Detection",
+            **result,
         })
 
+    except ValueError as exc:
+        return error_response(
+            str(exc),
+            400,
+        )
+
+    except POC2ModelError:
+        logger.exception("POC2 selected model prediction failed")
+
+        return jsonify({
+            "success": False,
+            "error": "POC2 model prediction failed.",
+            "result": unavailable_poc2_result(),
+        }), 503
+
     except Exception:
-        logger.exception("POC2 spam detection failed")
-        return error_response("Spam detection failed")
+        logger.exception("POC2 Spam/Ham detection failed")
+        return error_response(
+            "Spam/Ham detection failed.",
+            500,
+        )
 
 
 # ---------------------------------------------------------
@@ -1045,11 +1143,16 @@ def detect_phishing():
             )
 
         model = phishing_bundle.get("model")
-        vectorizer = phishing_bundle.get("vectorizer")
+        word_vectorizer = phishing_bundle.get("word_vectorizer")
+        char_vectorizer = phishing_bundle.get("char_vectorizer")
 
-        if model is None or vectorizer is None:
+        if (
+            model is None
+            or word_vectorizer is None
+            or char_vectorizer is None
+        ):
             return error_response(
-                "The POC3 bundle is missing its model or vectorizer.",
+                "The POC3 bundle is missing its model or vectorizers.",
                 500,
             )
 
@@ -1099,7 +1202,12 @@ def detect_phishing():
             re.sub(r"<[^>]+>", " ", combined_text),
         ).strip().lower()
 
-        features = vectorizer.transform([cleaned_email])
+        word_features = word_vectorizer.transform([cleaned_email])
+        char_features = char_vectorizer.transform([cleaned_email])
+        features = hstack(
+            [word_features, char_features],
+            format="csr",
+        )
 
         decision_score = float(
             model.decision_function(features)[0]
@@ -1111,20 +1219,39 @@ def detect_phishing():
             os.getenv("PHISHING_REVIEW_MARGIN", "1.25")
         )
 
-        review_required = bool(
+        model_review_required = bool(
             prediction == 1
             and decision_score
             < threshold + max(0.0, review_margin)
         )
 
-        label = (
-            "Review"
-            if review_required
-            else ("Phishing" if prediction == 1 else "Safe")
+        # Additional transaction-focused review.
+        transaction_review = review_transaction_email(
+            subject=subject,
+            sender=sender,
+            body=body,
+            decision_score=decision_score,
+            decision_threshold=threshold,
+        )
+
+        helper_review_required = bool(
+            transaction_review.get("review_required", False)
+        )
+
+        review_reasons = transaction_review.get("reasons", [])
+
+        # Review is supplementary; positive predictions remain Phishing.
+        review_required = bool(
+            prediction == 1
+            and (
+                model_review_required
+                or helper_review_required
+            )
         )
 
         normalized_subject = subject.lower().strip()
 
+        # Preserve the existing Canara UPI demo exception.
         is_canara_upi_transaction = (
             sender_lower == "canarabank@canarabank.com"
             and normalized_subject in {
@@ -1133,10 +1260,51 @@ def detect_phishing():
             }
         )
 
+        # Detect the known PayPal lookalike domain.
+        email_text_for_rules = (
+            subject + " " + sender + " " + body
+        ).lower()
+
+        is_paypal_impersonation = (
+            "paypa1-verify.com" in email_text_for_rules
+            and "paypal" in email_text_for_rules
+            and (
+                "suspended" in email_text_for_rules
+                or "verify" in email_text_for_rules
+            )
+        )
+
+        rule_applied = None
+
         if is_canara_upi_transaction:
             prediction = 0
             label = "Safe"
+            review_required = False
+            review_reasons = []
+            rule_applied = "canara_upi_demo_exception"
 
+        elif is_paypal_impersonation:
+            prediction = 1
+            label = "Phishing"
+            review_required = False
+            review_reasons = [
+                "Known deceptive PayPal-lookalike domain",
+                "PayPal brand impersonation",
+                "Suspicious account verification or suspension wording",
+            ]
+            rule_applied = "paypal_impersonation_rule"
+
+            logger.warning(
+                "POC3: PayPal impersonation rule matched. "
+                "Email classified as Phishing."
+            )
+
+        else:
+            label = (
+                "Phishing"
+                if prediction == 1
+                else "Safe"
+            )
         absolute_score = min(abs(decision_score), 700.0)
 
         confidence = round(
@@ -1152,6 +1320,11 @@ def detect_phishing():
             "confidence": confidence,
             "decision_score": round(decision_score, 6),
             "decision_threshold": threshold,
+            "review_required": review_required,
+            "review_reasons": review_reasons,
+            "financial_context": bool(
+                transaction_review.get("financial_context", False)
+            ),
             "rule_applied": (
                 "canara_upi_demo_exception"
                 if is_canara_upi_transaction
@@ -1162,8 +1335,6 @@ def detect_phishing():
     except Exception:
         logger.exception("POC3 phishing detection failed")
         return error_response("Phishing detection failed")
-
-
 # ---------------------------------------------------------
 # POC 4 - EMAIL CATEGORIZATION HELPER
 # ---------------------------------------------------------
@@ -1370,7 +1541,7 @@ def categorize_gmail_inbox():
         emails = []
         used_ids = set()
 
-        for item in live_emails[:INBOX_DISPLAY_LIMIT]:
+        for item in live_emails:
 
             if not isinstance(item, dict):
                 continue
@@ -1584,3 +1755,7 @@ if __name__ == "__main__":
         debug=True,
         ssl_context=(ssl_cert, ssl_key),
     )
+
+
+
+

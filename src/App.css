@@ -1,3 +1,4 @@
+
 /* =========================================
    GLOBAL
    ========================================= */
@@ -1471,6 +1472,7 @@
     display: none;
   }
 }
+
 /* =========================================
    SMARTMAIL - FULL PAGE COMPOSE EMAIL
    ========================================= */
@@ -2057,7 +2059,6 @@ html[data-theme="dark"] .sidebar {
   background: #241044 !important;
 }
 
-
 /* =========================================================
    SMARTMAIL DARK MODE — REMAINING WHITE SECTION FIX
    Targets inline white backgrounds without changing layout.
@@ -2146,7 +2147,6 @@ html[data-theme="dark"] .main-content button[style*="background: #4d5fe5"] {
 html[data-theme="dark"] .sidebar {
   background: #241044 !important;
 }
-
 
 /* =========================================================
    SMARTMAIL - FINAL DARK MODE FIX
@@ -2318,7 +2318,6 @@ html[data-theme="dark"] .detail-divider {
   border-color: #393647 !important;
 }
 
-
 /* =========================================================
    SMARTMAIL INBOX - REMAINING DARK MODE ELEMENTS
    ========================================================= */
@@ -2357,7 +2356,6 @@ html[data-theme="dark"] .inbox-page .smartmail-compose-btn:hover {
   background: #8061ed !important;
 }
 
-
 /* COMPACT INBOX FOLDER TABS */
 
 .inbox-page .inbox-summary {
@@ -2394,7 +2392,6 @@ html[data-theme="dark"] .inbox-page .inbox-summary .filter-option.active {
   border-color: #704de0 !important;
 }
 
-
 /* DASHBOARD DARK MODE - PROGRESS TRACKS */
 
 html[data-theme="dark"] .progress-track {
@@ -2402,3 +2399,83 @@ html[data-theme="dark"] .progress-track {
   border-color: #343143 !important;
 }
 
+/* DARK MODE - INBOX FILTER DROPDOWN */
+html[data-theme="dark"] .inbox-page .filter-menu {
+  background: #1c1b29 !important;
+  border: 1px solid #454158 !important;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.35) !important;
+}
+
+html[data-theme="dark"] .inbox-page .filter-menu .filter-option {
+  background: transparent !important;
+  color: #eeeaf7 !important;
+}
+
+html[data-theme="dark"] .inbox-page .filter-menu .filter-option:hover,
+html[data-theme="dark"] .inbox-page .filter-menu .filter-option.active {
+  background: #38285c !important;
+  color: #ffffff !important;
+}
+
+/* =========================================================
+   FINAL FIX — CLASSIFICATION BADGES IN DARK MODE
+   Overrides the broad inbox span color rule above.
+   ========================================================= */
+
+/* Dashboard classification badges */
+html[data-theme="dark"] .email-status.safe-status,
+html[data-theme="dark"] .email-status.safe-status span {
+  color: #86efac !important;
+  background-color: #123b2c !important;
+  border: 1px solid #26734d !important;
+}
+
+html[data-theme="dark"] .email-status.spam-status,
+html[data-theme="dark"] .email-status.spam-status span {
+  color: #fcd34d !important;
+  background-color: #49330d !important;
+  border: 1px solid #a66b15 !important;
+}
+
+html[data-theme="dark"] .email-status.phishing-status,
+html[data-theme="dark"] .email-status.phishing-status span {
+  color: #fca5a5 !important;
+  background-color: #491b1b !important;
+  border: 1px solid #b83b3b !important;
+}
+
+/* Inbox classification badges */
+html[data-theme="dark"] .inbox-page .inbox-status.safe,
+html[data-theme="dark"] .inbox-page .inbox-status.safe span {
+  color: #86efac !important;
+  background-color: #123b2c !important;
+  border: 1px solid #26734d !important;
+}
+
+html[data-theme="dark"] .inbox-page .inbox-status.spam,
+html[data-theme="dark"] .inbox-page .inbox-status.spam span {
+  color: #fcd34d !important;
+  background-color: #49330d !important;
+  border: 1px solid #a66b15 !important;
+}
+
+html[data-theme="dark"] .inbox-page .inbox-status.phishing,
+html[data-theme="dark"] .inbox-page .inbox-status.phishing span {
+  color: #fca5a5 !important;
+  background-color: #491b1b !important;
+  border: 1px solid #b83b3b !important;
+}
+
+/* Make any nested badge text or icons inherit the badge color */
+html[data-theme="dark"] .email-status *,
+html[data-theme="dark"] .inbox-status * {
+  color: inherit !important;
+  opacity: 1 !important;
+}
+
+html[data-theme="dark"] .email-status,
+html[data-theme="dark"] .inbox-status {
+  font-weight: 750 !important;
+  opacity: 1 !important;
+  text-shadow: none !important;
+}

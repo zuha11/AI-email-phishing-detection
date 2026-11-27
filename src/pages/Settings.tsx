@@ -1,4 +1,4 @@
-
+﻿
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   UserRound, Bell, ShieldCheck, Eye, EyeOff,
@@ -36,7 +36,90 @@ type PasswordFieldProps = {
   placeholder: string;
 };
 
+type SettingsPreferences = {
+  autoScan: boolean;
+  phishingAlerts: boolean;
+  emailNotifications: boolean;
+  overloadWarning: boolean;
+};
+
 const API_BASE_URL = `https://${window.location.hostname}:5000`;
+const SETTINGS_PREFERENCES_KEY = "smartmail_settings_preferences";
+
+const DEFAULT_PREFERENCES: SettingsPreferences = {
+  autoScan: true,
+  phishingAlerts: true,
+  emailNotifications: true,
+  overloadWarning: true,
+};
+
+// ---------------------------------------------------------
+// LOAD SAVED PREFERENCES
+// ---------------------------------------------------------
+
+function loadSettingsPreferences(): SettingsPreferences {
+  try {
+    const stored = localStorage.getItem(SETTINGS_PREFERENCES_KEY);
+
+    if (!stored) {
+      return { ...DEFAULT_PREFERENCES };
+    }
+
+    const parsed: unknown = JSON.parse(stored);
+
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return { ...DEFAULT_PREFERENCES };
+    }
+
+    const saved = parsed as Partial<SettingsPreferences>;
+
+    return {
+      autoScan:
+        typeof saved.autoScan === "boolean"
+          ? saved.autoScan
+          : DEFAULT_PREFERENCES.autoScan,
+
+      phishingAlerts:
+        typeof saved.phishingAlerts === "boolean"
+          ? saved.phishingAlerts
+          : DEFAULT_PREFERENCES.phishingAlerts,
+
+      emailNotifications:
+        typeof saved.emailNotifications === "boolean"
+          ? saved.emailNotifications
+          : DEFAULT_PREFERENCES.emailNotifications,
+
+      overloadWarning:
+        typeof saved.overloadWarning === "boolean"
+          ? saved.overloadWarning
+          : DEFAULT_PREFERENCES.overloadWarning,
+    };
+  } catch (error) {
+    console.error("Could not load SmartMail settings:", error);
+    return { ...DEFAULT_PREFERENCES };
+  }
+}
+
+// ---------------------------------------------------------
+// SAVE PREFERENCES
+// ---------------------------------------------------------
+
+function saveSettingsPreferences(
+  preferences: SettingsPreferences
+): void {
+  try {
+    localStorage.setItem(
+      SETTINGS_PREFERENCES_KEY,
+      JSON.stringify(preferences)
+    );
+  } catch (error) {
+    console.error("Could not save SmartMail settings:", error);
+  }
+}
 
 // ---------------------------------------------------------
 // AUTHENTICATION REQUEST HELPER
@@ -188,10 +271,17 @@ function Settings({
   const [email, setEmail] = useState("maryam@example.com");
   const [role] = useState("Admin");
 
-  const [autoScan, setAutoScan] = useState(true);
-  const [phishingAlerts, setPhishingAlerts] = useState(true);
-  const [emailNotifications, setEmailNotifications] = useState(true);
-  const [overloadWarning, setOverloadWarning] = useState(true);
+  // Load saved preferences when Settings mounts.
+  const [preferences, setPreferences] = useState<SettingsPreferences>(
+    () => loadSettingsPreferences()
+  );
+
+  const {
+    autoScan,
+    phishingAlerts,
+    emailNotifications,
+    overloadWarning,
+  } = preferences;
 
   // Two-factor authentication
   const [twoFactor, setTwoFactor] = useState(false);
@@ -219,6 +309,26 @@ function Settings({
   ) => {
     setNotice(message);
     setNoticeType(type);
+  };
+
+  // -------------------------------------------------------
+  // UPDATE AND SAVE PREFERENCES
+  // -------------------------------------------------------
+
+  const handlePreferenceChange = (
+    key: keyof SettingsPreferences,
+    checked: boolean
+  ) => {
+    setPreferences((previous) => {
+      const updated: SettingsPreferences = {
+        ...previous,
+        [key]: checked,
+      };
+
+      saveSettingsPreferences(updated);
+
+      return updated;
+    });
   };
 
   // -------------------------------------------------------
@@ -295,7 +405,6 @@ function Settings({
           "success"
         );
 
-        // Request authentication options for the saved passkey.
         const options = await authRequest(
           "/api/auth/2fa/passkey/enable/options",
           "POST"
@@ -312,12 +421,10 @@ function Settings({
           "success"
         );
 
-        // Authenticate using the existing passkey.
         const credential = await startAuthentication({
           optionsJSON: options,
         });
 
-        // Verify the assertion on the backend.
         const verifyData = await authRequest(
           "/api/auth/2fa/passkey/enable/verify",
           "POST",
@@ -340,7 +447,6 @@ function Settings({
           "Two-factor authentication has been successfully enabled.",
           "success"
         );
-
       } else {
         const password = window.prompt(
           "Enter your current account password to disable two-factor authentication:"
@@ -375,7 +481,6 @@ function Settings({
           "success"
         );
       }
-
     } catch (error) {
       const message =
         error instanceof Error
@@ -384,7 +489,6 @@ function Settings({
 
       showNotice(message, "error");
 
-      // Reload the actual backend state.
       try {
         const status = await authRequest("/api/auth/2fa/status");
 
@@ -396,7 +500,6 @@ function Settings({
       } catch {
         // Keep the last confirmed state.
       }
-
     } finally {
       setTwoFactorBusy(false);
     }
@@ -491,7 +594,6 @@ function Settings({
         data.message || "Your password has been changed successfully.",
         "success"
       );
-
     } catch (error) {
       showNotice(
         error instanceof Error
@@ -499,7 +601,6 @@ function Settings({
           : "Unable to change your password.",
         "error"
       );
-
     } finally {
       setPasswordBusy(false);
     }
@@ -1019,7 +1120,7 @@ function Settings({
       `}</style>
 
       <div className="settings-heading">
-        <h1>Settings</h1>
+        <h1>PhishSense Settings</h1>
         <p>Manage your SmartMail profile, preferences and security.</p>
       </div>
 
@@ -1136,7 +1237,9 @@ function Settings({
           <Toggle
             label="Email notifications"
             checked={emailNotifications}
-            onChange={setEmailNotifications}
+            onChange={(checked) =>
+              handlePreferenceChange("emailNotifications", checked)
+            }
           />
         </SettingRow>
 
@@ -1148,7 +1251,9 @@ function Settings({
           <Toggle
             label="Phishing alerts"
             checked={phishingAlerts}
-            onChange={setPhishingAlerts}
+            onChange={(checked) =>
+              handlePreferenceChange("phishingAlerts", checked)
+            }
           />
         </SettingRow>
 
@@ -1160,7 +1265,9 @@ function Settings({
           <Toggle
             label="Email overload warning"
             checked={overloadWarning}
-            onChange={setOverloadWarning}
+            onChange={(checked) =>
+              handlePreferenceChange("overloadWarning", checked)
+            }
           />
         </SettingRow>
       </section>
@@ -1185,7 +1292,9 @@ function Settings({
           <Toggle
             label="Automatic email scanning"
             checked={autoScan}
-            onChange={setAutoScan}
+            onChange={(checked) =>
+              handlePreferenceChange("autoScan", checked)
+            }
           />
         </SettingRow>
 
@@ -1260,7 +1369,7 @@ function Settings({
           <div className="settings-session-copy">
             <strong>{name || "SmartMail user"}</strong>
             <p>
-              {email || "No email address entered"} · {role}
+              {email || "No email address entered"} Â· {role}
             </p>
           </div>
 
@@ -1395,3 +1504,4 @@ function Settings({
 }
 
 export default Settings;
+

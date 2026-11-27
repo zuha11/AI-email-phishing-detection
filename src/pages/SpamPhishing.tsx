@@ -1,4 +1,4 @@
-import {
+﻿import {
   useCallback,
   useEffect,
   useMemo,
@@ -24,10 +24,10 @@ type SpamPhishingProps = {
 };
 
 type Threat = {
-  id: number;
+  id: string | number;
   sender: string;
   subject: string;
-  type: "PHISHING" | "SPAM" | "FLOODING";
+  type: "PHISHING" | "REVIEW" | "SPAM" | "FLOODING";
   email: string;
   category: string;
   reason: string;
@@ -44,6 +44,18 @@ type GmailEmail = {
   preview?: string;
   time?: string;
   read_status?: string;
+};
+type CachedClassificationEmail = {
+  id?: string | number;
+  email_id?: string | number;
+  sender?: string;
+  address?: string;
+  subject?: string;
+  preview?: string;
+  body?: string;
+  time?: string;
+  status?: string;
+  phishingStatus?: string;
 };
 
 type POC6Result = {
@@ -103,7 +115,7 @@ const demoThreats: Threat[] = [
   {
     id: 5,
     sender: "ICICI Bank Security",
-    subject: "Unusual Login Activity — Verify Your Account",
+    subject: "Unusual Login Activity â€” Verify Your Account",
     type: "PHISHING",
     email: "security@icici-account-alert.example",
     category: "Banking / Finance",
@@ -153,7 +165,7 @@ function mapPOC6Results(results: POC6Result[]): Threat[] {
       subject: result.subject || "Email flooding alert",
       type: "FLOODING",
       email: result.sender || "Sender unavailable",
-      category: "POC6 — Email Flooding Detection",
+      category: "POC6 â€” Email Flooding Detection",
       reason: [
         result.classification || "Email flooding pattern detected.",
         getReasons(result.reasons),
@@ -178,11 +190,75 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
   const [selectedThreat, setSelectedThreat] = useState<Threat | null>(null);
   const [searchText, setSearchText] = useState("");
   const [filter, setFilter] = useState<
-    "ALL" | "PHISHING" | "SPAM" | "FLOODING"
+    "ALL" | "PHISHING" | "REVIEW" | "SPAM" | "FLOODING"
   >("ALL");
   const [showMoreOptions, setShowMoreOptions] = useState(false);
 
   const [floodingThreats, setFloodingThreats] = useState<Threat[]>([]);
+  const [classificationThreats, setClassificationThreats] = useState<Threat[]>([]);
+  const loadClassificationThreats = useCallback(() => {
+    try {
+      const raw = localStorage.getItem("smartmail_classified_emails_v6");
+      const cached: CachedClassificationEmail[] = raw ? JSON.parse(raw) : [];
+
+      if (!Array.isArray(cached)) {
+        setClassificationThreats([]);
+        return;
+      }
+
+      const mapped: Threat[] = cached.flatMap((email, index) => {
+        const phishing = String(email.phishingStatus ?? "").toLowerCase();
+        const spamStatus = String(email.status ?? "").toLowerCase();
+
+        let type: Threat["type"];
+
+        if (phishing === "phishing") {
+          type = "PHISHING";
+        } else if (phishing === "review") {
+          type = "REVIEW";
+        } else if (spamStatus === "spam") {
+          type = "SPAM";
+        } else {
+          return [];
+        }
+
+        const sender = email.sender || email.address || "Unknown sender";
+
+        return [{
+          id: `classified-${email.id ?? email.email_id ?? index}`,
+          sender,
+          subject: email.subject || "(No subject)",
+          type,
+          email: email.address || sender,
+          category: type === "REVIEW" ? "POC3 Review" :
+                    type === "PHISHING" ? "POC3 Phishing" : "POC2 Spam",
+          reason: type === "REVIEW"
+            ? "POC3 recommends manual review. This is not a confirmed phishing result."
+            : type === "PHISHING"
+              ? "Flagged as phishing by POC3."
+              : "Flagged as spam by POC2.",
+          timestamp: convertTimestamp(email.time) ?? undefined,
+        }];
+      });
+
+      setClassificationThreats(mapped);
+    } catch (error) {
+      console.error("Could not load POC2/POC3 classifications:", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadClassificationThreats();
+
+    window.addEventListener("smartmail-classifications-updated", loadClassificationThreats);
+    window.addEventListener("focus", loadClassificationThreats);
+
+    return () => {
+      window.removeEventListener("smartmail-classifications-updated", loadClassificationThreats);
+      window.removeEventListener("focus", loadClassificationThreats);
+    };
+  }, [loadClassificationThreats]);
+
   const [emailsAnalysed, setEmailsAnalysed] = useState(0);
   const [highRisk, setHighRisk] = useState(0);
   const [mediumRisk, setMediumRisk] = useState(0);
@@ -195,10 +271,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
 
   const scanInProgressRef = useRef(false);
 
-  const threats = useMemo(
-    () => [...floodingThreats, ...demoThreats],
-    [floodingThreats]
-  );
+  const threats = useMemo(() => [...classificationThreats, ...floodingThreats, ...demoThreats], [classificationThreats, floodingThreats]);
 
   const runPOC6Scan = useCallback(async () => {
     if (scanInProgressRef.current) return;
@@ -740,7 +813,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Activity size={17} />
-            <strong>POC6 — Email Flooding Detection</strong>
+            <strong>POC6 â€” Email Flooding Detection</strong>
           </div>
           <p style={{ margin: "6px 0 0" }}>{scanError || scanMessage}</p>
           <p style={{ margin: "4px 0 0" }}>
@@ -892,7 +965,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
           }}
         >
           <h2 style={{ fontSize: 17, margin: "0 0 6px" }}>
-            Email Flooding — Risk Level Chart
+            Email Flooding â€” Risk Level Chart
           </h2>
 
           <p
@@ -1131,10 +1204,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                 onChange={(event) =>
                   setFilter(
                     event.target.value as
-                      | "ALL"
-                      | "PHISHING"
-                      | "SPAM"
-                      | "FLOODING"
+                      | "ALL" | "PHISHING" | "REVIEW" | "SPAM" | "FLOODING"
                   )
                 }
                 style={{
@@ -1147,6 +1217,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
               >
                 <option value="ALL">All threats</option>
                 <option value="PHISHING">Phishing examples</option>
+                <option value="REVIEW">Review required</option>
                 <option value="SPAM">Spam</option>
                 <option value="FLOODING">Email flooding</option>
               </select>
@@ -1296,7 +1367,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                     >
                       {threat.category}
                       {threat.timestamp
-                        ? ` • ${new Date(threat.timestamp).toLocaleString()}`
+                        ? ` â€¢ ${new Date(threat.timestamp).toLocaleString()}`
                         : ""}
                     </span>
                   </div>
@@ -1550,3 +1621,4 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     </div>
   );
 }
+

@@ -6,14 +6,13 @@ import {
   Star,
   Mail,
   ChevronLeft,
+  X,
   Trash2,
   Inbox as InboxIcon,
   FileText,
   RotateCcw,
   SlidersHorizontal,
-  X,
   ShieldCheck,
-  ShieldAlert,
   AlertTriangle,
   Plus,
   Send,
@@ -21,7 +20,7 @@ import {
   LoaderCircle,
 } from "lucide-react";
 
-type SecurityStatus = "Safe" | "Spam" | "Phishing" | "Unclassified";
+type SecurityStatus = "Safe" | "Spam" | "Unclassified";
 type MailFolder = "Inbox" | "Starred" | "Drafts" | "Bin";
 type EmailFilter = "All" | "Spam" | "Phishing" | "Unclassified";
 
@@ -33,6 +32,7 @@ export type InboxEmail = {
   preview: string;
   time: string;
   status: SecurityStatus;
+  phishingStatus?: "Phishing" | "Legitimate" | "Review" | "Unclassified";
   body?: string;
   unread?: boolean;
 };
@@ -70,13 +70,13 @@ export default function Inbox({
   emails,
   loading,
   error,
-  onRefresh,
   onOpenEmail,
 }: InboxProps) {
   const [folder, setFolder] = useState<MailFolder>("Inbox");
   const [emailFilter, setEmailFilter] = useState<EmailFilter>("All");
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<InboxEmail | null>(null);
+  const [composeOpen, setComposeOpen] = useState(false);
   const [starred, setStarred] = useState<string[]>(() => readIds(STARRED_KEY));
   const [trashed, setTrashed] = useState<string[]>(() => readIds(TRASH_KEY));
   const [filterOpen, setFilterOpen] = useState(false);
@@ -84,8 +84,6 @@ export default function Inbox({
 
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [draftsLoading, setDraftsLoading] = useState(false);
-
-  const [composeOpen, setComposeOpen] = useState(false);
   const [draftId, setDraftId] = useState<string | null>(null);
   const [recipient, setRecipient] = useState("");
   const [subject, setSubject] = useState("");
@@ -351,6 +349,10 @@ export default function Inbox({
       return folderEmails;
     }
 
+    if (emailFilter === "Phishing") {
+      return folderEmails.filter((email) => email.phishingStatus === "Phishing");
+    }
+
     return folderEmails.filter((email) => email.status === emailFilter);
   }, [folderEmails, emailFilter, folder]);
 
@@ -364,6 +366,28 @@ export default function Inbox({
         .includes(query)
     );
   }, [filteredEmails, search]);
+
+  const [selectedEmailIds, setSelectedEmailIds] = useState<string[]>([]);
+
+  const allVisibleSelected =
+    visibleEmails.length > 0 &&
+    visibleEmails.every((email) => selectedEmailIds.includes(email.id));
+
+  const toggleEmailSelection = (id: string) => {
+    setSelectedEmailIds((current) =>
+      current.includes(id)
+        ? current.filter((item) => item !== id)
+        : [...current, id]
+    );
+  };
+
+  const toggleSelectAll = () => {
+    setSelectedEmailIds((current) =>
+      allVisibleSelected
+        ? current.filter((id) => !visibleEmails.some((email) => email.id === id))
+        : [...new Set([...current, ...visibleEmails.map((email) => email.id)])]
+    );
+  };
 
   const activeEmails = emails.filter((email) => !trashed.includes(email.id));
 
@@ -425,6 +449,11 @@ export default function Inbox({
             <div className="detail-divider" />
 
             <div className="inbox-actions">
+          {folder !== "Drafts" && visibleEmails.length > 0 && (
+            <button type="button" className="filter-btn" onClick={toggleSelectAll}>
+              {allVisibleSelected ? "Deselect All" : "Select All"}
+            </button>
+          )}
               <button
                 className="filter-btn"
                 type="button"
@@ -457,6 +486,106 @@ export default function Inbox({
     );
   }
 
+  if (composeOpen) {
+    return (
+      <section className="smartmail-compose-page">
+        <div className="smartmail-compose-page-card">
+          <div className="smartmail-compose-page-heading">
+            <button
+              type="button"
+              className="inbox-icon-btn inbox-back-btn"
+              onClick={closeCompose}
+              disabled={composeBusy}
+              aria-label="Back to inbox"
+            >
+              <ChevronLeft size={20} />
+            </button>
+
+            <div>
+              <h1>{draftId ? "Edit Draft" : "New Message"}</h1>
+              <p>Compose an email using your connected Gmail account</p>
+            </div>
+          </div>
+
+          <div className="smartmail-compose-fields">
+            <div className="smartmail-compose-field">
+              <label htmlFor="compose-recipient">To</label>
+              <input
+                id="compose-recipient"
+                type="email"
+                placeholder="recipient@example.com"
+                value={recipient}
+                onChange={(event) => setRecipient(event.target.value)}
+                disabled={composeBusy}
+              />
+            </div>
+
+            <div className="smartmail-compose-field">
+              <label htmlFor="compose-subject">Subject</label>
+              <input
+                id="compose-subject"
+                type="text"
+                placeholder="Email subject"
+                value={subject}
+                onChange={(event) => setSubject(event.target.value)}
+                disabled={composeBusy}
+              />
+            </div>
+
+            <div className="smartmail-compose-field">
+              <label htmlFor="compose-body">Message</label>
+              <textarea
+                id="compose-body"
+                placeholder="Write your message..."
+                value={body}
+                onChange={(event) => setBody(event.target.value)}
+                rows={12}
+                disabled={composeBusy}
+              />
+            </div>
+          </div>
+
+          {composeError && (
+            <div className="smartmail-compose-error-box" role="alert">
+              {composeError}
+            </div>
+          )}
+
+          <div className="smartmail-compose-page-footer">
+            <div className="smartmail-compose-page-actions">
+              <button
+                type="button"
+                className="smartmail-compose-save"
+                onClick={() => void saveDraft()}
+                disabled={composeBusy}
+              >
+                {composeBusy ? (
+                  <LoaderCircle size={16} className="smartmail-spinning" />
+                ) : (
+                  <Save size={16} />
+                )}
+                Save Draft
+              </button>
+
+              <button
+                type="button"
+                className="smartmail-compose-send"
+                onClick={() => void sendEmail()}
+                disabled={composeBusy}
+              >
+                {composeBusy ? (
+                  <LoaderCircle size={16} className="smartmail-spinning" />
+                ) : (
+                  <Send size={16} />
+                )}
+                Send Email
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    );
+  }
   return (
     <section className="inbox-page">
       <div className="inbox-topbar">
@@ -471,6 +600,11 @@ export default function Inbox({
         </div>
 
         <div className="inbox-actions">
+          {folder !== "Drafts" && visibleEmails.length > 0 && (
+            <button type="button" className="filter-btn" onClick={toggleSelectAll}>
+              {allVisibleSelected ? "Deselect All" : "Select All"}
+            </button>
+          )}
           <button
             type="button"
             className="smartmail-compose-btn"
@@ -478,15 +612,6 @@ export default function Inbox({
           >
             <Plus size={17} />
             Compose
-          </button>
-
-          <button
-            type="button"
-            className="inbox-icon-btn"
-            onClick={() => void onRefresh()}
-            title="Refresh inbox"
-          >
-            <RefreshCw size={17} />
           </button>
         </div>
       </div>
@@ -616,7 +741,7 @@ export default function Inbox({
                     folder === "Bin" ? "Bin is empty" :
                     folder === "Starred" ? "No starred emails" :
                     emailFilter === "Spam" ? "No spam emails found" :
-                    emailFilter === "Phishing" ? "No phishing emails found" :
+                    
                     emailFilter === "Unclassified" ? "No unclassified emails" :
                     "No emails found"}
                 </h2>
@@ -638,7 +763,7 @@ export default function Inbox({
               }}
             >
               <div className="email-checkbox" onClick={(event) => event.stopPropagation()}>
-                <input type="checkbox" aria-label={`Select ${email.subject}`} />
+                <input type="checkbox" checked={selectedEmailIds.includes(email.id)} onChange={() => toggleEmailSelection(email.id)} aria-label={`Select ${email.subject}`} />
               </div>
 
               {folder !== "Drafts" && (
@@ -674,7 +799,7 @@ export default function Inbox({
                 <>
                   <span className={`inbox-status ${email.status.toLowerCase()}`}>
                     {email.status === "Safe" ? <ShieldCheck size={12} /> :
-                      email.status === "Phishing" ? <ShieldAlert size={12} /> :
+                      
                       email.status === "Spam" ? <AlertTriangle size={12} /> : null}
                     {email.status}
                   </span>
@@ -734,98 +859,19 @@ export default function Inbox({
         Showing {visibleEmails.length} of {filteredEmails.length} emails
       </div>
 
-      {composeOpen && (
-        <div className="smartmail-compose-overlay">
-          <div
-            className="smartmail-compose-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="compose-heading"
-          >
-            <div className="smartmail-compose-header">
-              <div>
-                <h2 id="compose-heading">
-                  {draftId ? "Edit Draft" : "New Message"}
-                </h2>
-                <p>Compose an email using your connected Gmail account</p>
-              </div>
-
-              <button
-                type="button"
-                className="inbox-icon-btn"
-                onClick={closeCompose}
-                disabled={composeBusy}
-                aria-label="Close compose window"
-              >
-                <X size={19} />
-              </button>
-            </div>
-
-            <div className="smartmail-compose-fields">
-              <label>
-                To
-                <input
-                  type="email"
-                  placeholder="recipient@example.com"
-                  value={recipient}
-                  onChange={(event) => setRecipient(event.target.value)}
-                  disabled={composeBusy}
-                />
-              </label>
-
-              <label>
-                Subject
-                <input
-                  type="text"
-                  placeholder="Email subject"
-                  value={subject}
-                  onChange={(event) => setSubject(event.target.value)}
-                  disabled={composeBusy}
-                />
-              </label>
-
-              <label>
-                Message
-                <textarea
-                  placeholder="Write your message..."
-                  value={body}
-                  onChange={(event) => setBody(event.target.value)}
-                  rows={10}
-                  disabled={composeBusy}
-                />
-              </label>
-            </div>
-
-            {composeError && (
-              <p className="smartmail-compose-error" role="alert">
-                {composeError}
-              </p>
-            )}
-
-            <div className="smartmail-compose-footer">
-              <button
-                type="button"
-                className="filter-btn"
-                onClick={() => void saveDraft()}
-                disabled={composeBusy}
-              >
-                {composeBusy ? <LoaderCircle size={16} /> : <Save size={16} />}
-                Save Draft
-              </button>
-
-              <button
-                type="button"
-                className="smartmail-compose-send"
-                onClick={() => void sendEmail()}
-                disabled={composeBusy}
-              >
-                {composeBusy ? <LoaderCircle size={16} /> : <Send size={16} />}
-                Send Email
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </section>
   );
 }
+
+
+
+
+
+
+
+
+
+
+
+
+

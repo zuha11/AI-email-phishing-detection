@@ -3,6 +3,7 @@ import email
 import imaplib
 import os
 import re
+
 from email.header import decode_header
 from email.utils import parseaddr
 
@@ -12,17 +13,19 @@ from email.utils import parseaddr
 # ---------------------------------------------------------
 
 IMAP_SERVER = "imap.gmail.com"
-IMAP_TIMEOUT = 30
+IMAP_TIMEOUT = 60
 
-BATCH_SIZE = 251
-MAX_INBOX_EMAILS = 251
+# None = fetch every Inbox email.
+MAX_INBOX_EMAILS = None
 
-GMAIL_SEARCH_CRITERIA = 'X-GM-RAW "category:primary"'
+# POC1 header-fetch performance settings
+HEADER_BATCH_SIZE = 50
+HEADER_MAX_RETRIES = 2
 
-# Filtering rules for SmartMail display only.
-SHAMA_EMAIL_ADDRESS = "shamaparveen0818@gmail.com"
-TRANSACTION_EMAIL_ADDRESS = "canarabank@canarabank.com"
-TRANSACTION_SUBJECT_KEYWORD = "transaction alert"
+# POC4 performance settings
+POC4_BODY_BATCH_SIZE = 10
+POC4_BODY_MAX_BYTES = 65536
+POC4_BODY_MAX_RETRIES = 2
 
 
 # ---------------------------------------------------------
@@ -30,7 +33,8 @@ TRANSACTION_SUBJECT_KEYWORD = "transaction alert"
 # ---------------------------------------------------------
 
 def connect_gmail():
-    """Connect to Gmail using the configured app credentials."""
+    """Connect to Gmail using configured environment credentials."""
+
     account = os.environ.get("SMARTMAIL_EMAIL")
     password = os.environ.get("SMARTMAIL_APP_PASSWORD")
 
@@ -57,26 +61,55 @@ def connect_gmail():
         raise
 
 
+def connect_gmail_inbox():
+    """Connect to Gmail and open Inbox in read-only mode."""
+
+    connection = connect_gmail()
+
+    try:
+        status, _ = connection.select("INBOX", readonly=True)
+
+        if status != "OK":
+            raise RuntimeError("Could not open Gmail Inbox.")
+
+        return connection
+
+    except Exception:
+        try:
+            connection.logout()
+        except Exception:
+            pass
+        raise
+
+
 # ---------------------------------------------------------
 # EMAIL HEADER HELPERS
 # ---------------------------------------------------------
 
 def decode_mime_header(value):
     """Decode an email header into readable text."""
+
     if not value:
         return ""
 
-    parts = decode_header(value)
     result = []
 
-    for part, encoding in parts:
+    for part, encoding in decode_header(value):
+
         if isinstance(part, bytes):
-            result.append(
-                part.decode(
+            try:
+                decoded = part.decode(
                     encoding or "utf-8",
                     errors="replace",
                 )
-            )
+            except (LookupError, UnicodeError):
+                decoded = part.decode(
+                    "utf-8",
+                    errors="replace",
+                )
+
+            result.append(decoded)
+
         else:
             result.append(part)
 
@@ -89,6 +122,7 @@ def decode_mime_header(value):
 
 def _decode_payload(part):
     """Decode a message part safely into text."""
+
     payload = part.get_payload(decode=True)
 
     if not payload:
@@ -97,24 +131,22 @@ def _decode_payload(part):
     charset = part.get_content_charset() or "utf-8"
 
     try:
-        return payload.decode(
-            charset,
-            errors="replace",
-        )
+        return payload.decode(charset, errors="replace")
+
     except (LookupError, UnicodeError):
-        return payload.decode(
-            "utf-8",
-            errors="replace",
-        )
+        return payload.decode("utf-8", errors="replace")
 
 
 def extract_email_bodies(message):
-    """Extract readable plain-text and HTML bodies."""
+    """Extract readable plain-text and HTML email bodies."""
+
     body_text = []
     body_html = []
 
     if message.is_multipart():
+
         for part in message.walk():
+
             if part.is_multipart():
                 continue
 
@@ -140,433 +172,433 @@ def extract_email_bodies(message):
                     body_html.append(html)
 
     else:
-        content_type = message.get_content_type()
-        content = _decode_payload(message)
 
-        if content_type == "text/html":
-            body_html.append(content)
-        else:
-            body_text.append(content)
+        disposition = str(
+            message.get("Content-Disposition", "")
+        ).lower()
+
+        if "attachment" not in disposition:
+
+            content = _decode_payload(message)
+
+            if message.get_content_type() == "text/html":
+                body_html.append(content)
+            else:
+                body_text.append(content)
 
     return "\n".join(body_text), "\n".join(body_html)
 
 
 def get_email_preview(message):
-    """Return a short text preview without loading attachments."""
-    body_text, _ = extract_email_bodies(message)
+    """Return a short email preview."""
 
-    if body_text.strip():
-        return body_text.strip()[:300]
+    body_text, body_html = extract_email_bodies(message)
+    body = body_text or body_html
+
+    if body.strip():
+        return body.strip()[:300]
 
     return "(No text preview available)"
 
 
 # ---------------------------------------------------------
-# SMARTMAIL INBOX DISPLAY FILTER
+# IMAP RESPONSE HELPERS
 # ---------------------------------------------------------
 
-def filter_emails_for_smartmail(emails):
-    """
-    Before the first Shama Parveen email, keep:
-    - The newest Canara Bank transaction alert only.
-    - All Nykaa emails.
-    - All Airtel emails.
-
-    Keep Shama Parveen and every email after her unchanged.
-
-    This only filters SmartMail's returned list.
-    It does not delete or modify Gmail messages.
-    """
-
-    if not emails:
-        return emails
-
-    # Find the first Shama Parveen email.
-    shama_index = None
-
-    for index, item in enumerate(emails):
-        address = str(
-            item.get("address", "")
-        ).strip().lower()
-
-        sender = str(
-            item.get("sender", "")
-        ).strip().lower()
-
-        if (
-            address == SHAMA_EMAIL_ADDRESS
-            or sender == "shama parveen"
-            or sender == SHAMA_EMAIL_ADDRESS
-        ):
-            shama_index = index
-            break
-
-    # Safety: if Shama's email is not found,
-    # do not remove anything.
-    if shama_index is None:
-        print(
-            "POC1 FILTER: Shama Parveen boundary not found. "
-            "Keeping the original email list unchanged.",
-            flush=True,
-        )
-        return emails
-
-    # Emails before Shama.
-    emails_before_shama = emails[:shama_index]
-
-    # Preserve all Nykaa and Airtel emails.
-    protected_emails = []
-
-    # Keep only the newest matching Canara transaction.
-    newest_transaction = None
-
-    for item in emails_before_shama:
-
-        address = str(
-            item.get("address", "")
-        ).strip().lower()
-
-        sender = str(
-            item.get("sender", "")
-        ).strip().lower()
-
-        subject = str(
-            item.get("subject", "")
-        ).strip().lower()
-
-        searchable_text = (
-            address + " " + sender + " " + subject
-        )
-
-        # Preserve Nykaa emails.
-        is_nykaa = "nykaa" in searchable_text
-
-        # Preserve Airtel emails.
-        is_airtel = "airtel" in searchable_text
-
-        if is_nykaa or is_airtel:
-            protected_emails.append(item)
-            continue
-
-        # Identify Canara transaction alerts.
-        is_transaction = (
-            address == TRANSACTION_EMAIL_ADDRESS
-            and TRANSACTION_SUBJECT_KEYWORD in subject
-        )
-
-        if (
-            is_transaction
-            and newest_transaction is None
-        ):
-            newest_transaction = item
-
-    # Keep Shama and every email below her unchanged.
-    shama_and_remaining_emails = emails[shama_index:]
-
-    filtered_emails = []
-
-    # Keep the one newest transaction email, if found.
-    if newest_transaction is not None:
-        filtered_emails.append(newest_transaction)
-
-    # Keep all protected Nykaa and Airtel emails.
-    filtered_emails.extend(protected_emails)
-
-    # Keep all emails from Shama onward.
-    filtered_emails.extend(
-        shama_and_remaining_emails
-    )
-
-    removed_count = (
-        len(emails) - len(filtered_emails)
-    )
-
-    print(
-        "POC1 FILTER: SmartMail display filtering completed. "
-        f"Kept {len(filtered_emails)} emails; "
-        f"removed {removed_count} emails before Shama. "
-        f"Nykaa/Airtel preserved: {len(protected_emails)}. "
-        f"Canara transaction retained: "
-        f"{newest_transaction.get('id') if newest_transaction else 'None found'}.",
-        flush=True,
-    )
-
-    return filtered_emails
-
-
-# ---------------------------------------------------------
-# IMAP RESPONSE PARSING
-# ---------------------------------------------------------
-
-def _extract_fetch_metadata(message_data):
-    """Extract UID, flags, and raw header bytes from an IMAP response."""
-    records = {}
+def _extract_flags(message_data):
+    """Extract IMAP flags from a UID FETCH response."""
 
     for item in message_data or []:
-        if not isinstance(item, tuple) or len(item) < 2:
+
+        if not isinstance(item, tuple):
             continue
 
-        metadata, raw_headers = item[0], item[1]
+        metadata = item[0]
 
         if not isinstance(metadata, bytes):
             continue
 
-        metadata_text = metadata.decode(
-            "utf-8",
-            errors="replace",
+        match = re.search(
+            rb"\bFLAGS\s+\(([^)]*)\)",
+            metadata,
+            flags=re.IGNORECASE,
         )
 
-        uid_match = re.search(
-            r"\bUID\s+(\d+)\b",
-            metadata_text,
-        )
-
-        if not uid_match:
-            continue
-
-        uid = uid_match.group(1)
-
-        flags_match = re.search(
-            r"\bFLAGS\s+\(([^)]*)\)",
-            metadata_text,
-        )
-
-        flags_text = (
-            flags_match.group(1)
-            if flags_match
-            else ""
-        )
-
-        if isinstance(raw_headers, bytes):
-            records[uid] = {
-                "headers": raw_headers,
-                "flags": flags_text,
+        if match:
+            return {
+                flag.decode(
+                    "ascii",
+                    errors="ignore",
+                ).lower()
+                for flag in match.group(1).split()
             }
 
-    return records
+    return set()
+
+
+def _extract_uid(metadata):
+    """Extract UID from IMAP FETCH response metadata."""
+
+    if not isinstance(metadata, bytes):
+        return None
+
+    match = re.search(
+        rb"\bUID\s+(\d+)\b",
+        metadata,
+        flags=re.IGNORECASE,
+    )
+
+    if not match:
+        return None
+
+    return match.group(1).decode("ascii", errors="ignore")
+
+
+def _parse_header_batch(message_data):
+    """
+    Parse a batched UID FETCH response.
+
+    Returns:
+        Dictionary mapping UID strings to parsed email details.
+    """
+
+    results = {}
+
+    for item in message_data or []:
+
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+
+        metadata = item[0]
+        raw_headers = item[1]
+
+        if not isinstance(metadata, bytes):
+            continue
+
+        if not isinstance(raw_headers, bytes):
+            continue
+
+        uid = _extract_uid(metadata)
+
+        if not uid:
+            continue
+
+        try:
+            message = email.message_from_bytes(raw_headers)
+
+            sender_name, sender_address = parseaddr(
+                decode_mime_header(message.get("From", ""))
+            )
+
+            flags = _extract_flags([item])
+            unread = "\\seen" not in flags
+
+            results[uid] = {
+                "id": uid,
+
+                "sender": (
+                    sender_name
+                    or sender_address
+                    or "Unknown sender"
+                ),
+
+                "address": sender_address,
+
+                "subject": decode_mime_header(
+                    message.get("Subject", "(No subject)")
+                ),
+
+                "preview": (
+                    "Open email to view its message preview."
+                ),
+
+                "time": decode_mime_header(
+                    message.get("Date", "")
+                ),
+
+                "unread": unread,
+
+                "readStatus": (
+                    "Unread" if unread else "Read"
+                ),
+            }
+
+        except Exception as exc:
+            print(
+                f"POC1 DEBUG: Could not parse UID {uid}: {exc}",
+                flush=True,
+            )
+
+    return results
+
+
+def _fetch_header_batch(connection, uid_batch):
+    """Fetch headers and flags for multiple UIDs in one IMAP request."""
+
+    uid_set = ",".join(uid_batch)
+
+    return connection.uid(
+        "fetch",
+        uid_set,
+        "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+    )
 
 
 # ---------------------------------------------------------
-# POC 1 - FETCH GMAIL PRIMARY READ/UNREAD EMAILS
+# POC1 - FETCH READ AND UNREAD EMAILS
 # ---------------------------------------------------------
 
 def fetch_read_unread_emails():
     """
-    Fetch Gmail Primary email headers and read/unread flags.
+    Fetch lightweight headers for Inbox emails using batched IMAP requests.
 
-    Apply SmartMail display filtering after fetching:
-    - Keep the newest Canara Bank transaction before Shama.
-    - Preserve all Nykaa and Airtel emails before Shama.
-    - Keep Shama and all emails below her.
+    Features:
+    - No 251-email limit.
+    - Newest emails first.
+    - Batched header requests.
+    - Read/unread status detection.
+    - Read-only Inbox access.
+    - BODY.PEEK does not mark messages as read.
+    - Reconnection and retry for failed batches.
     """
 
     connection = None
-    emails = []
 
     try:
+
         print(
             "POC1 DEBUG: Connecting to Gmail...",
             flush=True,
         )
 
-        connection = connect_gmail()
+        connection = connect_gmail_inbox()
 
-        status, _ = connection.select(
-            "INBOX",
-            readonly=True,
-        )
-
-        if status != "OK":
-            raise RuntimeError(
-                "Could not open the Gmail Inbox."
-            )
-
-        # Search Gmail Primary emails.
         status, data = connection.uid(
             "search",
             None,
-            GMAIL_SEARCH_CRITERIA,
+            "ALL",
         )
 
         if status != "OK":
             raise RuntimeError(
-                "Could not retrieve Gmail Primary emails. "
-                "Check whether Gmail supports the category search."
+                "Could not retrieve Gmail messages."
             )
 
         if not data or not data[0]:
-            print(
-                "POC1 DEBUG: No Gmail Primary emails found.",
-                flush=True,
-            )
+            print("POC1 DEBUG: Inbox is empty.", flush=True)
             return []
 
-        # Newest UIDs first.
-        all_uids = list(
-            reversed(data[0].split())
-        )
+        # Gmail returns UIDs in ascending order.
+        # Reverse them so newest emails are processed first.
+        message_uids = list(reversed(data[0].split()))
 
-        total_primary_uids = len(all_uids)
+        if MAX_INBOX_EMAILS is not None:
+            message_uids = message_uids[:MAX_INBOX_EMAILS]
 
-        # Limit before fetching headers.
-        selected_uids = all_uids[:MAX_INBOX_EMAILS]
-        selected_count = len(selected_uids)
+        message_uids = [
+            uid.decode("ascii", errors="ignore")
+            for uid in message_uids
+        ]
+
+        total = len(message_uids)
 
         print(
-            f"POC1 DEBUG: Found {total_primary_uids} "
-            f"Gmail Primary emails. Fetching newest "
-            f"{selected_count} in batches of {BATCH_SIZE}...",
+            f"POC1 DEBUG: Inbox emails found: {total}",
             flush=True,
         )
 
-        for start in range(
-            0,
-            selected_count,
-            BATCH_SIZE,
+        print(
+            f"POC1 DEBUG: Header batch size: {HEADER_BATCH_SIZE}",
+            flush=True,
+        )
+
+        if total == 0:
+            return []
+
+        batches = [
+            message_uids[start:start + HEADER_BATCH_SIZE]
+            for start in range(0, total, HEADER_BATCH_SIZE)
+        ]
+
+        email_results = {}
+
+        print(
+            f"POC1 DEBUG: Total header batches: {len(batches)}",
+            flush=True,
+        )
+
+        for batch_number, uid_batch in enumerate(
+            batches,
+            start=1,
         ):
 
-            uid_batch = selected_uids[
-                start:start + BATCH_SIZE
-            ]
+            missing_uids = list(uid_batch)
+            batch_success = False
 
-            uid_set = b",".join(uid_batch)
+            for attempt in range(HEADER_MAX_RETRIES + 1):
 
-            try:
-                status, message_data = connection.uid(
-                    "fetch",
-                    uid_set,
-                    "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
-                )
+                try:
 
-                if status != "OK":
-                    print(
-                        f"POC1 DEBUG: Batch starting "
-                        f"at {start} failed; continuing.",
-                        flush=True,
-                    )
-                    continue
+                    if connection is None:
+                        connection = connect_gmail_inbox()
 
-                batch_records = _extract_fetch_metadata(
-                    message_data
-                )
-
-                for uid_bytes in uid_batch:
-
-                    uid = uid_bytes.decode(
-                        "ascii",
-                        errors="ignore",
-                    )
-
-                    record = batch_records.get(uid)
-
-                    if not record:
-                        continue
-
-                    try:
-                        message = email.message_from_bytes(
-                            record["headers"]
-                        )
-
-                        flags_text = record["flags"]
-
-                        unread = (
-                            "\\Seen"
-                            not in flags_text.split()
-                        )
-
-                        sender_name, sender_address = parseaddr(
-                            decode_mime_header(
-                                message.get("From", "")
-                            )
-                        )
-
-                        emails.append({
-                            "id": uid,
-                            "sender": (
-                                sender_name
-                                or sender_address
-                                or "Unknown sender"
-                            ),
-                            "address": sender_address,
-                            "subject": decode_mime_header(
-                                message.get(
-                                    "Subject",
-                                    "(No subject)",
-                                )
-                            ),
-                            "preview": (
-                                "Open email to view its "
-                                "message preview."
-                            ),
-                            "time": decode_mime_header(
-                                message.get("Date", "")
-                            ),
-                            "unread": unread,
-                            "readStatus": (
-                                "Unread" if unread else "Read"
-                            ),
-                        })
-
-                    except (ValueError, TypeError) as exc:
                         print(
-                            f"POC1 DEBUG: Skipping "
-                            f"UID {uid}: {exc}",
+                            "POC1 DEBUG: Gmail connection restored.",
                             flush=True,
                         )
 
-                processed = min(
-                    start + len(uid_batch),
-                    selected_count,
-                )
+                    status, message_data = _fetch_header_batch(
+                        connection,
+                        missing_uids,
+                    )
+
+                    if status != "OK":
+                        raise RuntimeError(
+                            f"Header fetch failed for batch {batch_number}."
+                        )
+
+                    parsed_results = _parse_header_batch(
+                        message_data
+                    )
+
+                    email_results.update(parsed_results)
+
+                    missing_uids = [
+                        uid for uid in missing_uids
+                        if uid not in email_results
+                    ]
+
+                    batch_success = True
+
+                    print(
+                        f"POC1 DEBUG: Batch "
+                        f"{batch_number}/{len(batches)} "
+                        f"| Retrieved {len(parsed_results)} "
+                        f"| Missing {len(missing_uids)}",
+                        flush=True,
+                    )
+
+                    break
+
+                except (
+                    imaplib.IMAP4.abort,
+                    imaplib.IMAP4.error,
+                    TimeoutError,
+                    OSError,
+                    RuntimeError,
+                ) as exc:
+
+                    print(
+                        f"POC1 DEBUG: Batch {batch_number} "
+                        f"attempt {attempt + 1} failed: {exc}",
+                        flush=True,
+                    )
+
+                    if connection is not None:
+                        try:
+                            connection.logout()
+                        except Exception:
+                            pass
+
+                        connection = None
+
+                    if attempt < HEADER_MAX_RETRIES:
+                        try:
+                            connection = connect_gmail_inbox()
+                        except Exception as reconnect_error:
+                            print(
+                                "POC1 DEBUG: Reconnection failed: "
+                                f"{reconnect_error}",
+                                flush=True,
+                            )
+                            connection = None
+
+            # Fallback: fetch any missing UID individually.
+            # This prevents one unusual response from losing an email.
+            if missing_uids:
 
                 print(
-                    f"POC1 DEBUG: Processed "
-                    f"{processed}/{selected_count} "
-                    f"selected Primary UIDs; collected "
-                    f"{len(emails)} emails.",
+                    f"POC1 DEBUG: Individual fallback for "
+                    f"{len(missing_uids)} messages in batch "
+                    f"{batch_number}.",
                     flush=True,
                 )
 
-            except (
-                imaplib.IMAP4.abort,
-                TimeoutError,
-                OSError,
-            ) as exc:
+                for uid in missing_uids:
 
-                print(
-                    "POC1 DEBUG: Connection "
-                    f"interrupted during batch: {exc}",
-                    flush=True,
-                )
-                break
+                    for attempt in range(HEADER_MAX_RETRIES + 1):
 
-            except imaplib.IMAP4.error as exc:
+                        try:
 
-                print(
-                    f"POC1 DEBUG: IMAP batch error: {exc}",
-                    flush=True,
-                )
-                continue
+                            if connection is None:
+                                connection = connect_gmail_inbox()
+
+                            status, message_data = connection.uid(
+                                "fetch",
+                                uid.encode("ascii"),
+                                "(UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+                            )
+
+                            if status != "OK":
+                                raise RuntimeError(
+                                    f"Could not fetch UID {uid}."
+                                )
+
+                            parsed = _parse_header_batch(
+                                message_data
+                            )
+
+                            email_results.update(parsed)
+                            break
+
+                        except Exception as exc:
+
+                            print(
+                                f"POC1 DEBUG: Fallback attempt "
+                                f"{attempt + 1} failed for UID "
+                                f"{uid}: {exc}",
+                                flush=True,
+                            )
+
+                            if connection is not None:
+                                try:
+                                    connection.logout()
+                                except Exception:
+                                    pass
+
+                                connection = None
+
+                            if attempt < HEADER_MAX_RETRIES:
+                                try:
+                                    connection = connect_gmail_inbox()
+                                except Exception:
+                                    connection = None
+
+            print(
+                f"POC1 DEBUG: Completed batch "
+                f"{batch_number}/{len(batches)} "
+                f"| Total headers collected: "
+                f"{len(email_results)}/{total}",
+                flush=True,
+            )
+
+        # Preserve newest-first order from the original UID search.
+        emails = [
+            email_results[uid]
+            for uid in message_uids
+            if uid in email_results
+        ]
 
         print(
-            f"POC1 DEBUG: Fetched {len(emails)} "
-            "email headers before SmartMail filtering.",
-            flush=True,
-        )
-
-        # Apply display filtering only after fetching
-        # the actual Gmail messages.
-        emails = filter_emails_for_smartmail(emails)
-
-        print(
-            f"POC1 DEBUG: Returning {len(emails)} "
-            "emails to SmartMail.",
+            f"POC1 DEBUG: Returned {len(emails)} email headers "
+            f"out of {total} Inbox UIDs.",
             flush=True,
         )
 
         return emails
 
     finally:
+
         if connection is not None:
             try:
                 connection.logout()
@@ -575,29 +607,304 @@ def fetch_read_unread_emails():
 
 
 # ---------------------------------------------------------
-# FETCH FULL CONTENT OF ONE EMAIL
+# POC4 - FETCH EMAIL BODY BATCHES
+# ---------------------------------------------------------
+
+def _parse_fetched_body(message_data, body_results):
+    """Parse partial email responses and save their text bodies."""
+
+    for item in message_data or []:
+
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+
+        metadata = item[0]
+        raw_message = item[1]
+
+        if not isinstance(raw_message, bytes):
+            continue
+
+        uid = _extract_uid(metadata)
+
+        if not uid:
+            continue
+
+        try:
+
+            message = email.message_from_bytes(raw_message)
+
+            body_text, body_html = extract_email_bodies(message)
+
+            body_results[uid] = (
+                body_text or body_html or ""
+            )
+
+        except Exception as exc:
+
+            print(
+                f"POC4 BODY DEBUG: Could not parse UID "
+                f"{uid}: {exc}",
+                flush=True,
+            )
+
+
+def _fetch_body_batch(connection, uid_batch):
+    """Fetch a limited amount of raw data for a batch of emails."""
+
+    uid_set = ",".join(uid_batch)
+
+    fetch_command = (
+        f"(UID BODY.PEEK[]<0.{POC4_BODY_MAX_BYTES}>)"
+    )
+
+    return connection.uid(
+        "fetch",
+        uid_set,
+        fetch_command,
+    )
+
+
+def fetch_email_bodies_by_uid(message_uids):
+    """
+    Retrieve email bodies using limited-size IMAP fetches.
+
+    Features:
+    - Read-only Inbox access.
+    - BODY.PEEK preserves unread status.
+    - Limited raw-message download per email.
+    - Smaller batches.
+    - Automatic reconnect and retry.
+    - Missing UIDs are retried only.
+    """
+
+    if not message_uids:
+        return {}
+
+    selected_uids = list(dict.fromkeys(
+        str(uid).strip()
+        for uid in message_uids
+        if str(uid).strip().isdigit()
+    ))
+
+    if not selected_uids:
+        return {}
+
+    body_results = {}
+    connection = None
+    total = len(selected_uids)
+
+    try:
+
+        print(
+            "POC4 BODY DEBUG: Starting optimized body retrieval.",
+            flush=True,
+        )
+
+        print(
+            f"POC4 BODY DEBUG: Emails to retrieve: {total}",
+            flush=True,
+        )
+
+        print(
+            f"POC4 BODY DEBUG: Batch size: {POC4_BODY_BATCH_SIZE}",
+            flush=True,
+        )
+
+        print(
+            f"POC4 BODY DEBUG: Maximum raw data per email: "
+            f"{POC4_BODY_MAX_BYTES} bytes",
+            flush=True,
+        )
+
+        connection = connect_gmail_inbox()
+
+        batches = [
+            selected_uids[start:start + POC4_BODY_BATCH_SIZE]
+            for start in range(0, total, POC4_BODY_BATCH_SIZE)
+        ]
+
+        for batch_number, uid_batch in enumerate(
+            batches,
+            start=1,
+        ):
+
+            missing_uids = [
+                uid for uid in uid_batch
+                if uid not in body_results
+            ]
+
+            for attempt in range(POC4_BODY_MAX_RETRIES + 1):
+
+                if not missing_uids:
+                    break
+
+                try:
+
+                    if connection is None:
+                        connection = connect_gmail_inbox()
+
+                        print(
+                            "POC4 BODY DEBUG: Gmail reconnected.",
+                            flush=True,
+                        )
+
+                    status, message_data = _fetch_body_batch(
+                        connection,
+                        missing_uids,
+                    )
+
+                    if status != "OK":
+                        raise RuntimeError(
+                            f"IMAP fetch failed for batch {batch_number}."
+                        )
+
+                    _parse_fetched_body(
+                        message_data,
+                        body_results,
+                    )
+
+                    missing_uids = [
+                        uid for uid in missing_uids
+                        if uid not in body_results
+                    ]
+
+                    if missing_uids:
+                        print(
+                            f"POC4 BODY DEBUG: "
+                            f"{len(missing_uids)} messages missing "
+                            f"in batch {batch_number}.",
+                            flush=True,
+                        )
+
+                    break
+
+                except (
+                    imaplib.IMAP4.abort,
+                    TimeoutError,
+                    OSError,
+                    imaplib.IMAP4.error,
+                    RuntimeError,
+                ) as exc:
+
+                    print(
+                        f"POC4 BODY DEBUG: Batch {batch_number} "
+                        f"attempt {attempt + 1} failed: {exc}",
+                        flush=True,
+                    )
+
+                    if connection is not None:
+                        try:
+                            connection.logout()
+                        except Exception:
+                            pass
+
+                        connection = None
+
+                    if attempt < POC4_BODY_MAX_RETRIES:
+                        try:
+                            connection = connect_gmail_inbox()
+                        except Exception as reconnect_error:
+                            print(
+                                "POC4 BODY DEBUG: Reconnection failed: "
+                                f"{reconnect_error}",
+                                flush=True,
+                            )
+                            connection = None
+
+            print(
+                f"POC4 BODY DEBUG: "
+                f"Batch {batch_number}/{len(batches)} complete. "
+                f"{len(body_results)}/{total} bodies retrieved.",
+                flush=True,
+            )
+
+        # Final retry for any missing UIDs.
+        missing_uids = [
+            uid for uid in selected_uids
+            if uid not in body_results
+        ]
+
+        if missing_uids:
+
+            print(
+                f"POC4 BODY DEBUG: Final retry for "
+                f"{len(missing_uids)} missing messages.",
+                flush=True,
+            )
+
+            for uid in missing_uids:
+
+                for attempt in range(2):
+
+                    try:
+
+                        if connection is None:
+                            connection = connect_gmail_inbox()
+
+                        status, message_data = _fetch_body_batch(
+                            connection,
+                            [uid],
+                        )
+
+                        if status == "OK":
+                            _parse_fetched_body(
+                                message_data,
+                                body_results,
+                            )
+
+                        break
+
+                    except Exception as exc:
+
+                        print(
+                            f"POC4 BODY DEBUG: Retry failed "
+                            f"for UID {uid}: {exc}",
+                            flush=True,
+                        )
+
+                        if connection is not None:
+                            try:
+                                connection.logout()
+                            except Exception:
+                                pass
+
+                            connection = None
+
+        print(
+            f"POC4 BODY DEBUG: Finished. "
+            f"{len(body_results)}/{total} bodies retrieved.",
+            flush=True,
+        )
+
+        return body_results
+
+    finally:
+
+        if connection is not None:
+            try:
+                connection.logout()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------
+# POC1 - FETCH ONE EMAIL'S FULL CONTENT
 # ---------------------------------------------------------
 
 def fetch_email_content(message_uid):
-    """Fetch the full content of one email using its Gmail UID."""
+    """Fetch one email's full content without marking it as read."""
 
-    if not message_uid or not str(message_uid).isdigit():
+    if (
+        not message_uid
+        or not str(message_uid).isdigit()
+    ):
         raise ValueError("Invalid email ID.")
 
     connection = None
 
     try:
-        connection = connect_gmail()
 
-        status, _ = connection.select(
-            "INBOX",
-            readonly=True,
-        )
-
-        if status != "OK":
-            raise RuntimeError(
-                "Could not open the Gmail Inbox."
-            )
+        connection = connect_gmail_inbox()
 
         status, message_data = connection.uid(
             "fetch",
@@ -615,7 +922,6 @@ def fetch_email_content(message_uid):
                 item[1]
                 for item in message_data or []
                 if isinstance(item, tuple)
-                and len(item) > 1
                 and isinstance(item[1], bytes)
             ),
             None,
@@ -626,46 +932,46 @@ def fetch_email_content(message_uid):
                 "Email content was not found."
             )
 
-        message = email.message_from_bytes(
-            raw_message
-        )
+        message = email.message_from_bytes(raw_message)
 
         sender_name, sender_address = parseaddr(
-            decode_mime_header(
-                message.get("From", "")
-            )
+            decode_mime_header(message.get("From", ""))
         )
 
-        body_text, body_html = extract_email_bodies(
-            message
-        )
+        body_text, body_html = extract_email_bodies(message)
 
         return {
             "id": str(message_uid),
+
             "sender": (
                 sender_name
                 or sender_address
                 or "Unknown sender"
             ),
+
             "address": sender_address,
+
             "subject": decode_mime_header(
-                message.get(
-                    "Subject",
-                    "(No subject)",
-                )
+                message.get("Subject", "(No subject)")
             ),
+
             "time": decode_mime_header(
                 message.get("Date", "")
             ),
+
             "preview": (
                 body_text[:300]
+                or body_html[:300]
                 or "(No text preview available)"
             ),
+
             "bodyText": body_text,
+
             "bodyHtml": body_html,
         }
 
     finally:
+
         if connection is not None:
             try:
                 connection.logout()
