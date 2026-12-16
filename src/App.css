@@ -1,4 +1,4 @@
-
+﻿
 /* =========================================
    GLOBAL
    ========================================= */
@@ -1879,7 +1879,7 @@ html[data-theme="dark"] .dashboard-detail-page p {
   color: #aaa4b8 !important;
 }
 
-/* Top bar — preserve purple sidebar */
+/* Top bar â€” preserve purple sidebar */
 html[data-theme="dark"] .top-bar {
   background: #171624 !important;
   border-color: #343143 !important;
@@ -2060,7 +2060,7 @@ html[data-theme="dark"] .sidebar {
 }
 
 /* =========================================================
-   SMARTMAIL DARK MODE — REMAINING WHITE SECTION FIX
+   SMARTMAIL DARK MODE â€” REMAINING WHITE SECTION FIX
    Targets inline white backgrounds without changing layout.
    ========================================================= */
 
@@ -2418,7 +2418,7 @@ html[data-theme="dark"] .inbox-page .filter-menu .filter-option.active {
 }
 
 /* =========================================================
-   FINAL FIX — CLASSIFICATION BADGES IN DARK MODE
+   FINAL FIX â€” CLASSIFICATION BADGES IN DARK MODE
    Overrides the broad inbox span color rule above.
    ========================================================= */
 
@@ -2479,3 +2479,234 @@ html[data-theme="dark"] .inbox-status {
   opacity: 1 !important;
   text-shadow: none !important;
 }
+
+/* ==========================================
+   PHISHSENSE - CONSISTENT PRESENTATION TYPOGRAPHY
+   ========================================== */
+
+/* Brand and sidebar */
+#root .brand-text h2 { font-size: 19px !important; }
+#root .brand-text span { font-size: 10px !important; }
+#root .nav-item { font-size: 15px !important; }
+#root .profile-info strong { font-size: 16px !important; }
+#root .profile-info span { font-size: 14px !important; }
+#root .engine-heading { font-size: 11px !important; }
+#root .engine-status,
+#root .online-status { font-size: 13px !important; }
+
+/* Page and dashboard headings */
+#root .page-title { font-size: 20px !important; }
+#root .welcome-section h1 { font-size: 28px !important; }
+#root .welcome-section p { font-size: 15px !important; }
+#root .section-header h2 { font-size: 20px !important; }
+#root .section-header p { font-size: 14px !important; }
+#root .stat-label { font-size: 14px !important; }
+#root .stat-card h2 { font-size: 28px !important; }
+#root .stat-description { font-size: 14px !important; }
+
+/* Dashboard email cards */
+#root .email-content strong { font-size: 16px !important; }
+#root .email-content span { font-size: 15px !important; }
+#root .email-status { font-size: 13px !important; }
+#root .email-time { font-size: 13px !important; }
+#root .threat-info,
+#root .threat-info strong { font-size: 14px !important; }
+
+/* AI engine and dashboard details */
+#root .ai-small-title { font-size: 11px !important; }
+#root .ai-engine-content h2 { font-size: 20px !important; }
+#root .ai-engine-content p { font-size: 14px !important; }
+#root .ai-features span { font-size: 13px !important; }
+#root .ai-active strong { font-size: 13px !important; }
+#root .ai-active small { font-size: 12px !important; }
+#root .dashboard-detail-card h1 { font-size: 28px !important; }
+#root .dashboard-detail-card p { font-size: 15px !important; }
+#root .detail-list div { font-size: 15px !important; }
+#root .profile-detail strong { font-size: 16px !important; }
+#root .profile-detail span { font-size: 14px !important; }
+#root .detail-number { font-size: 38px !important; }
+#root .detail-number span { font-size: 14px !important; }
+#root .detail-action-btn,
+#root .back-dashboard-btn { font-size: 14px !important; }
+
+/* Inbox */
+#root .inbox-title-area h1 { font-size: 27px !important; }
+#root .inbox-title-area p { font-size: 15px !important; }
+#root .inbox-search input,
+#root .filter-btn,
+#root .filter-option { font-size: 15px !important; }
+#root .inbox-summary strong { font-size: 15px !important; }
+#root .inbox-summary span { font-size: 14px !important; }
+#root .inbox-sender strong,
+#root .inbox-message strong { font-size: 16px !important; }
+#root .inbox-sender span,
+#root .inbox-message span { font-size: 15px !important; }
+#root .inbox-time,
+#root .inbox-status { font-size: 13px !important; }
+#root .inbox-footer,
+#root .clear-filter-btn { font-size: 14px !important; }
+
+/* Email details */
+#root .detail-avatar { font-size: 16px !important; }
+#root .detail-sender h2 { font-size: 18px !important; }
+#root .detail-sender span,
+#root .detail-time { font-size: 14px !important; }
+#root .email-detail-content h2 { font-size: 22px !important; }
+#root .detail-body { font-size: 16px !important; }
+#root .empty-inbox h2 { font-size: 20px !important; }
+#root .empty-inbox p { font-size: 15px !important; }
+
+/* Compose Email */
+#root .smartmail-compose-page-heading h1 { font-size: 27px !important; }
+#root .smartmail-compose-page-heading p { font-size: 14px !important; }
+#root .smartmail-compose-field label { font-size: 14px !important; }
+#root .smartmail-compose-field input,
+#root .smartmail-compose-field textarea { font-size: 15px !important; }
+#root .smartmail-compose-page button { font-size: 14px !important; }
+#root .smartmail-compose-page .error-message,
+#root .smartmail-compose-page .success-message { font-size: 14px !important; }
+
+/* General app text and controls */
+#root .app p { font-size: 15px; }
+#root .app input,
+#root .app textarea,
+#root .app select { font-size: 15px; }
+
+/* Keep the interface comfortable on smaller screens */
+@media (max-width: 650px) {
+  #root .nav-item { font-size: 14px !important; }
+  #root .welcome-section h1,
+  #root .inbox-title-area h1 { font-size: 24px !important; }
+  #root .smartmail-compose-page-heading h1 { font-size: 22px !important; }
+}
+
+/* ==========================================
+   END PHISHSENSE TYPOGRAPHY
+   ========================================== */
+
+/* ===== PhishSense: dashboard readability refinement ===== */
+#root .nav-item { font-size: 16px !important; }
+#root .page-title { font-size: 21px !important; }
+#root .stat-label { font-size: 15px !important; }
+#root .stat-description { font-size: 15px !important; }
+#root .email-content strong { font-size: 17px !important; }
+#root .email-content span { font-size: 16px !important; }
+#root .email-status,
+#root .email-time { font-size: 14px !important; }
+#root .section-header h2 { font-size: 21px !important; }
+#root .section-header p { font-size: 15px !important; }
+/* ===== End dashboard refinement ===== */
+
+/* Inbox readability refinement */ #root .inbox-title-area h1 { font-size: 29px !important; } #root .inbox-title-area p { font-size: 16px !important; } #root .inbox-sender strong, #root .inbox-message strong { font-size: 17px !important; } #root .inbox-sender span, #root .inbox-message span { font-size: 16px !important; } #root .inbox-time, #root .inbox-status { font-size: 14px !important; } #root .inbox-search input, #root .filter-btn, #root .filter-option { font-size: 16px !important; } #root .inbox-summary strong { font-size: 16px !important; } #root .inbox-summary span { font-size: 15px !important; }
+/* ===== Email Detection presentation typography ===== */ #root .detection-page .detection-heading { font-size: 29px !important; } #root .detection-page .detection-description { font-size: 16px !important; } #root .detection-page .detection-email-picker label { font-size: 15px !important; } #root .detection-page .detection-email-picker select { font-size: 16px !important; } #root .detection-page .detection-subject { font-size: 22px !important; } #root .detection-page .phishing-badge { font-size: 13px !important; } #root .detection-page .detection-sender-info strong { font-size: 16px !important; } #root .detection-page .detection-sender-info span { font-size: 14px !important; } #root .detection-page .detection-meta { font-size: 14px !important; } #root .detection-page .detection-body, #root .detection-page .detection-body p { font-size: 16px !important; line-height: 1.8 !important; } #root .detection-page .detection-links-title { font-size: 14px !important; } #root .detection-page .link-left span { font-size: 15px !important; } #root .detection-page .suspicious-label { font-size: 13px !important; } #root .detection-page .detection-status { font-size: 15px !important; } #root .detection-page .detection-loading { font-size: 15px !important; } #root .detection-page .manual-scan, #root .detection-page .cancel-btn, #root .detection-page .check-email-btn-detection { font-size: 16px !important; } #root .detection-page .detection-result h2 { font-size: 27px !important; } #root .detection-page .detection-result p { font-size: 16px !important; } /* ===== End Email Detection typography ===== */
+/* Categories page readability */
+#root .category-card-name { font-size: 19px !important; }
+#root .category-card-description { font-size: 15px !important; line-height: 1.5 !important; }
+#root .category-count-text { font-size: 14px !important; }
+#root .category-count { font-size: 16px !important; }
+#root .category-refresh { font-size: 15px !important; }
+/* Spam and Phishing page readability */
+#root .sp-section-subtitle,
+#root .sp-threat-subtitle { font-size: 15px !important; }
+
+#root .sp-chart-footnote { font-size: 13px !important; }
+
+#root .sp-threat-category { font-size: 13px !important; }
+
+#root .sp-threat-type-spam { font-size: 12px !important; }
+
+#root .sp-review-button { font-size: 16px !important; }
+
+/* Settings page readability */
+#root .settings-label { font-size: 15px !important; }
+
+#root .settings-primary-btn,
+#root .settings-secondary-btn,
+#root .settings-danger-btn { font-size: 15px !important; }
+
+/* ===== PhishSense Settings readability ===== */
+
+#root .settings-page h2,
+#root .settings-content h2 {
+  font-size: 21px !important;
+}
+
+#root .settings-row-copy strong {
+  font-size: 16px !important;
+}
+
+#root .settings-session-copy strong {
+  font-size: 15px !important;
+}
+
+#root .settings-label {
+  font-size: 15px !important;
+}
+
+#root .settings-primary-btn,
+#root .settings-secondary-btn,
+#root .settings-danger-btn {
+  font-size: 15px !important;
+}
+
+/* ===== End Settings readability ===== */
+/* Categories: final screenshot readability */
+#root .category-card-name { font-size: 19px !important; }
+#root .category-card-description { font-size: 15px !important; }
+#root .category-count-text { font-size: 15px !important; }
+#root .category-count { font-size: 18px !important; }
+#root .category-refresh { font-size: 16px !important; }
+/* Spam / Phishing — threat queue readability refinement */
+#root .sp-threat-queue strong,
+#root .sp-threat-queue p {
+  font-size: 15px !important;
+}
+
+#root .sp-threat-category {
+  font-size: 14px !important;
+}
+
+#root .sp-threat-type-spam {
+  font-size: 13px !important;
+}
+
+#root .sp-threat-subtitle {
+  font-size: 16px !important;
+}
+
+#root .sp-section-subtitle {
+  font-size: 16px !important;
+}
+
+/* Spam / Phishing — threat card readability */
+#root .sp-threat-icon-spam + div strong {
+  font-size: 15px !important;
+}
+
+#root .sp-threat-icon-spam + div p {
+  font-size: 15px !important;
+  line-height: 1.5 !important;
+}
+
+#root .sp-threat-type-spam {
+  font-size: 13px !important;
+}
+
+#root .sp-threat-category {
+  font-size: 13px !important;
+}
+
+#root .sp-threat-icon-spam + div p { font-size: 15px !important; line-height: 1.5 !important; }
+
+/* Spam Phishing small text refinement */
+#root .sp-stat-card span,#root .sp-risk-high,#root .sp-risk-medium,#root .sp-risk-low,#root .sp-threat-category,#root .sp-chart-footnote{font-size:14px!important;}
+#root .sp-threat-type-phishing{font-size:13px!important;}
+#root .sp-section>strong{font-size:14px!important;}
+
+/* Final Spam Phishing chart and search readability */
+#root svg text{font-size:13px!important;}
+#root .sp-search-input{font-size:14px!important;}
+
+/* Final Spam Phishing chart and search readability */
+#root svg text{font-size:13px!important;}
+#root .sp-search-input{font-size:14px!important;}

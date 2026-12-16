@@ -1,4 +1,4 @@
-﻿
+
 import os
 import re
 import json
@@ -12,9 +12,6 @@ from email.message import EmailMessage
 from email.utils import parseaddr
 
 from dotenv import load_dotenv
-import joblib
-import numpy as np
-from scipy.sparse import hstack
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
@@ -24,15 +21,13 @@ from poc1_email_status import (
     fetch_email_bodies_by_uid,
 )
 from email_flooding_poc import analyze_email_flooding
-from poc3_transaction_review import review_transaction_email
 from auth_api import init_auth, get_current_user
 
-# POC2 - Frozen selected Spam/Ham model adapter.
-from src.pages.poc2_selected_model import (
-    POC2ModelError,
-    load_selected_model,
-    predict_poc2_email,
-    unavailable_poc2_result,
+from gmail_oauth import (
+    register_gmail_oauth_routes,
+    fetch_read_unread_emails_for_user,
+    fetch_email_content_for_user,
+    fetch_email_bodies_for_user,
 )
 
 
@@ -80,72 +75,6 @@ logger = logging.getLogger("SmartMail")
 
 
 # ---------------------------------------------------------
-# MODEL PATHS
-# ---------------------------------------------------------
-
-PHISHING_MODEL_PATH = os.path.join(
-    BASE_DIR, "src", "pages", "phishing_detector.pkl"
-)
-
-CATEGORIZATION_MODEL_PATH = os.path.join(
-    BASE_DIR, "src", "pages", "email_categorization_model.pkl"
-)
-
-phishing_bundle = None
-categorization_bundle = None
-
-poc4_cache = {
-    "emails": None,
-}
-
-
-# ---------------------------------------------------------
-# POC2 MODEL STATUS
-# ---------------------------------------------------------
-
-# Load and validate the exact selected POC2 model once at
-# backend startup. The adapter checks its SHA-256 hash.
-# This does not train or modify the model.
-
-poc2_model_loaded = False
-poc2_model_error = None
-
-try:
-    load_selected_model()
-    poc2_model_loaded = True
-    logger.info(
-        "POC2: Exact selected Spam/Ham model loaded and validated."
-    )
-
-except POC2ModelError as exc:
-    poc2_model_error = str(exc)
-    logger.exception(
-        "POC2: Selected model could not be loaded or validated."
-    )
-
-
-# ---------------------------------------------------------
-# MODEL LOADER
-# ---------------------------------------------------------
-
-def load_model(path):
-    if not os.path.isfile(path):
-        logger.warning("Model file not found: %s", path)
-        return None
-
-    try:
-        bundle = joblib.load(path)
-        logger.info("Loaded model: %s", path)
-        return bundle
-
-    except Exception:
-        logger.exception("Could not load model: %s", path)
-        return None
-phishing_bundle = load_model(PHISHING_MODEL_PATH)
-categorization_bundle = load_model(CATEGORIZATION_MODEL_PATH)
-
-
-# ---------------------------------------------------------
 # COMMON HELPERS
 # ---------------------------------------------------------
 
@@ -186,7 +115,6 @@ def get_request_value(data, *keys):
                 return value
 
         else:
-            # Let the POC2 adapter reject invalid non-text values.
             return value
 
     return ""
@@ -398,6 +326,12 @@ def authenticated_mail_user():
         return None
 
 
+
+register_gmail_oauth_routes(
+    app,
+    authenticated_mail_user,
+)
+
 def valid_email_address(address):
     address = str(address or "").strip()
 
@@ -443,20 +377,48 @@ def get_mail_account():
             401,
         )
 
-    email_address, _ = get_mail_credentials()
+    try:
+        gmail_status = get_gmail_status(user_id)
 
-    if not email_address:
+        if not isinstance(gmail_status, dict):
+            raise RuntimeError(
+                "Gmail status returned an invalid response."
+            )
+
+        if not gmail_status.get("connected"):
+            return jsonify({
+                "success": True,
+                "connected": False,
+                "from": None,
+                "message": "No Gmail account is connected.",
+            })
+
+        email_address = gmail_status.get("gmail_address")
+
+        if not email_address:
+            return jsonify({
+                "success": True,
+                "connected": False,
+                "from": None,
+                "message": "Connected Gmail address is unavailable.",
+            })
+
+        return jsonify({
+            "success": True,
+            "connected": True,
+            "from": email_address,
+            "gmail_address": email_address,
+        })
+
+    except Exception:
+        logger.exception(
+            "Could not retrieve Gmail account for user %s",
+            user_id,
+        )
         return error_response(
-            "Connected Gmail account is not configured.",
+            "Could not retrieve the connected Gmail account.",
             503,
         )
-
-    return jsonify({
-        "success": True,
-        "from": email_address,
-    })
-
-
 @app.route("/api/mail/drafts", methods=["GET"])
 def get_mail_drafts():
     user_id = authenticated_mail_user()
@@ -811,9 +773,6 @@ def home():
         "message": "SmartMail Security API is running",
         "pocs": [
             "POC 1 - Email Read and Unread",
-            "POC 2 - Spam and Ham Detection",
-            "POC 3 - Phishing Detection",
-            "POC 4 - Email Categorization",
             "POC 6 - Email Flooding Detection",
         ],
     })
@@ -824,172 +783,143 @@ def health():
     return jsonify({
         "success": True,
         "backend": "running",
-        "poc2_model_loaded": poc2_model_loaded,
-        "poc3_model_loaded": phishing_bundle is not None,
-        "poc4_model_loaded": categorization_bundle is not None,
         "poc6_available": callable(analyze_email_flooding),
     })
 
 
 # ---------------------------------------------------------
 # POC 1 - LIVE GMAIL EMAIL READ AND UNREAD
-# ---------------------------------------------------------
-
-# No global Inbox display limit. All fetched Gmail headers are returned.
+# Uses the Gmail account connected by the currently signed-in SmartMail user.
 
 
 @app.route("/api/poc1/emails", methods=["GET"])
 def get_poc1_emails():
-    try:
-        logger.info("POC1: Starting live Gmail Inbox retrieval.")
+    user_id = authenticated_mail_user()
 
-        live_emails = fetch_read_unread_emails()
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+
+    try:
+        logger.info("POC1: Fetching inbox for authenticated Gmail user.")
+
+        live_emails = fetch_read_unread_emails_for_user(user_id)
 
         if not isinstance(live_emails, list):
-            raise RuntimeError(
-                "Gmail retrieval returned an invalid email list."
-            )
+            raise RuntimeError("Gmail retrieval returned an invalid email list.")
 
         emails = []
 
         for item in live_emails:
-
             if not isinstance(item, dict):
                 continue
 
             email_id = str(
-                item.get("id")
-                or item.get("email_id")
-                or ""
+                item.get("id") or item.get("email_id") or ""
             ).strip()
 
             if not email_id:
                 continue
 
-            sender_address = str(
-                item.get("address") or ""
-            ).strip()
-
-            sender_name = str(
-                item.get("sender") or ""
-            ).strip()
+            sender_address = str(item.get("address") or "").strip()
+            sender_name = str(item.get("sender") or "").strip()
 
             read_status = str(
                 item.get("readStatus")
                 or item.get("read_status")
-                or (
-                    "Unread"
-                    if item.get("unread")
-                    else "Read"
-                )
+                or ("Unread" if item.get("unread") else "Read")
             )
 
             emails.append({
                 "id": email_id,
                 "email_id": email_id,
-                "sender": (
-                    sender_address
-                    or sender_name
-                    or "Unknown sender"
-                ),
+                "sender": sender_address or sender_name or "Unknown sender",
                 "sender_name": sender_name,
                 "address": sender_address,
-                "subject": str(
-                    item.get("subject") or "(No subject)"
-                ),
+                "subject": str(item.get("subject") or "(No subject)"),
                 "preview": str(
                     item.get("preview")
                     or "Open email to view its message preview."
                 ),
-                "time": str(
-                    item.get("time") or ""
-                ),
+                "time": str(item.get("time") or ""),
                 "read_status": read_status,
                 "unread": bool(
-                    item.get(
-                        "unread",
-                        read_status.lower() == "unread"
-                    )
+                    item.get("unread", read_status.lower() == "unread")
                 ),
             })
 
-        logger.info(
-            "POC1: Successfully retrieved %s live Gmail emails.",
-            len(emails),
-        )
+        logger.info("POC1: Retrieved %s Gmail emails.", len(emails))
 
         return jsonify({
             "success": True,
             "poc": "POC 1 - Email Read and Unread",
-            "source": "live_gmail_imap",
+            "source": "gmail_api_oauth",
             "count": len(emails),
             "emails": emails,
         })
 
     except Exception:
-        logger.exception("POC1 live Gmail retrieval failed")
-
+        logger.exception("POC1 OAuth Gmail inbox retrieval failed")
         return error_response(
-            "Could not retrieve live Gmail emails. "
-            "Check Gmail connection and app credentials.",
+            "Could not retrieve emails. Check that your Gmail account is connected.",
             503,
         )
 
 
-
 @app.route("/api/poc1/emails/batch-bodies", methods=["POST"])
 def get_poc1_email_bodies_batch():
+    user_id = authenticated_mail_user()
+
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+
     try:
         payload = request.get_json(silent=True) or {}
-        requested_uids = payload.get("uids", [])
+        requested_ids = payload.get("uids", payload.get("ids", []))
 
-        if not isinstance(requested_uids, list):
-            return error_response("UIDs must be provided as a list.", 400)
+        if not isinstance(requested_ids, list):
+            return error_response("Email IDs must be provided as a list.", 400)
 
-        uids = list(dict.fromkeys(
-            str(uid).strip()
-            for uid in requested_uids
-            if str(uid).strip().isdigit()
+        email_ids = list(dict.fromkeys(
+            str(value).strip()
+            for value in requested_ids
+            if value is not None and str(value).strip()
         ))
 
-        if not uids:
-            return error_response("No valid email UIDs supplied.", 400)
+        if not email_ids:
+            return error_response("No valid email IDs supplied.", 400)
 
-        if len(uids) > 251:
-            return error_response("Too many email UIDs supplied.", 400)
+        if len(email_ids) > 200:
+            return error_response("Too many email IDs supplied. Maximum is 200.", 400)
 
-        logger.info(
-            "POC1: Starting batch body retrieval for %s emails.",
-            len(uids),
-        )
-
-        bodies = fetch_email_bodies_by_uid(uids)
+        bodies = fetch_email_bodies_for_user(user_id, email_ids)
 
         if not isinstance(bodies, dict):
-            raise RuntimeError("Batch body retrieval returned invalid data.")
-
-        logger.info(
-            "POC1: Retrieved %s of %s email bodies.",
-            len(bodies),
-            len(uids),
-        )
+            raise RuntimeError("Gmail batch body retrieval returned invalid data.")
 
         return jsonify({
             "success": True,
             "count": len(bodies),
-            "requested_count": len(uids),
+            "requested_count": len(email_ids),
             "bodies": bodies,
         })
 
     except Exception:
-        logger.exception("POC1 batch email body retrieval failed")
+        logger.exception("POC1 OAuth Gmail batch body retrieval failed")
         return error_response("Could not retrieve email bodies.", 503)
 
 
 @app.route("/api/poc1/emails/<email_id>", methods=["GET"])
 def get_poc1_email_content(email_id):
+    user_id = authenticated_mail_user()
+
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+
     try:
-        email_data = fetch_email_content(email_id)
+        email_data = fetch_email_content_for_user(user_id, email_id)
+
+        if not email_data:
+            return error_response("Email not found.", 404)
 
         return jsonify({
             "success": True,
@@ -998,645 +928,10 @@ def get_poc1_email_content(email_id):
         })
 
     except Exception:
-        logger.exception("POC1 email detail fetch failed")
+        logger.exception("POC1 OAuth Gmail email detail fetch failed")
+        return error_response("Could not fetch the selected email.", 503)
 
-        return error_response(
-            "Could not fetch the selected email"
-        )
 
-
-# ---------------------------------------------------------
-# POC 2 - SELECTED FROZEN SPAM/HAM MODEL
-# ---------------------------------------------------------
-
-@app.route("/api/poc2/detect", methods=["POST"])
-def detect_spam_ham():
-    try:
-        if not poc2_model_loaded:
-            return jsonify({
-                "success": False,
-                "error": (
-                    "The selected POC2 Spam/Ham model is unavailable. "
-                    "Check the model file and SHA-256 validation."
-                ),
-                "result": unavailable_poc2_result(),
-            }), 503
-
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        subject = get_request_value(
-            data,
-            "subject",
-        )
-
-        body = get_request_value(
-            data,
-            "body",
-            "email",
-            "text",
-            "content",
-        )
-
-        sender = get_request_value(
-            data,
-            "sender",
-            "address",
-            "from",
-        )
-
-        receiver = get_request_value(
-            data,
-            "receiver",
-            "to",
-            "receiver_email",
-        )
-
-        # The adapter validates input types, limits field lengths,
-        # builds the exact training text layout and performs prediction.
-        result = predict_poc2_email(
-            subject=subject,
-            body=body,
-            sender=sender,
-            receiver=receiver,
-        )
-
-        return jsonify({
-            "success": True,
-            "poc": 2,
-            "name": "Spam and Ham Detection",
-            **result,
-        })
-
-    except ValueError as exc:
-        return error_response(
-            str(exc),
-            400,
-        )
-
-    except POC2ModelError:
-        logger.exception("POC2 selected model prediction failed")
-
-        return jsonify({
-            "success": False,
-            "error": "POC2 model prediction failed.",
-            "result": unavailable_poc2_result(),
-        }), 503
-
-    except Exception:
-        logger.exception("POC2 Spam/Ham detection failed")
-        return error_response(
-            "Spam/Ham detection failed.",
-            500,
-        )
-
-
-# ---------------------------------------------------------
-# POC 3 - PHISHING DETECTION
-# ---------------------------------------------------------
-
-@app.route("/api/poc3/detect", methods=["POST"])
-def detect_phishing():
-    try:
-        if phishing_bundle is None:
-            return error_response(
-                "Phishing model could not be loaded. "
-                "Check src/pages/phishing_detector.pkl.",
-                503,
-            )
-
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        subject = get_request_text(data, "subject")
-        sender = get_request_text(
-            data, "sender", "address", "from"
-        )
-        body = get_request_text(
-            data, "body", "email", "text", "content"
-        )
-
-        if not any([
-            subject.strip(),
-            sender.strip(),
-            body.strip(),
-        ]):
-            return error_response(
-                "Provide an email subject, sender, or body.",
-                400,
-            )
-
-        if not isinstance(phishing_bundle, dict):
-            return error_response(
-                "The original POC3 model bundle must be a dictionary.",
-                500,
-            )
-
-        model = phishing_bundle.get("model")
-        word_vectorizer = phishing_bundle.get("word_vectorizer")
-        char_vectorizer = phishing_bundle.get("char_vectorizer")
-
-        if (
-            model is None
-            or word_vectorizer is None
-            or char_vectorizer is None
-        ):
-            return error_response(
-                "The POC3 bundle is missing its model or vectorizers.",
-                500,
-            )
-
-        if not hasattr(model, "decision_function"):
-            return error_response(
-                "The original POC3 model must support decision_function().",
-                500,
-            )
-
-        threshold = float(
-            phishing_bundle.get("decision_threshold", 0.066)
-        )
-
-        urls = " ".join(re.findall(
-            r"https?://[^\s<>\"']+|www\.[^\s<>\"']+",
-            body,
-            flags=re.IGNORECASE,
-        ))
-
-        sender_lower = sender.lower().strip()
-        sender_domain = ""
-
-        if "@" in sender_lower:
-            sender_domain = sender_lower.split("@", 1)[-1]
-            sender_domain = sender_domain.split(">", 1)[0].strip()
-            sender_domain = sender_domain.split()[0]
-
-        combined_text = (
-            (subject + " ") * 2
-            + (sender + " ") * 2
-            + body + " "
-            + urls + " "
-            + (
-                "senderdomain_"
-                + re.sub(
-                    r"[^a-z0-9]+",
-                    "_",
-                    sender_domain,
-                ).strip("_")
-                + " "
-            ) * 3
-        ).lower()
-
-        cleaned_email = re.sub(
-            r"\s+",
-            " ",
-            re.sub(r"<[^>]+>", " ", combined_text),
-        ).strip().lower()
-
-        word_features = word_vectorizer.transform([cleaned_email])
-        char_features = char_vectorizer.transform([cleaned_email])
-        features = hstack(
-            [word_features, char_features],
-            format="csr",
-        )
-
-        decision_score = float(
-            model.decision_function(features)[0]
-        )
-
-        prediction = int(decision_score >= threshold)
-
-        review_margin = float(
-            os.getenv("PHISHING_REVIEW_MARGIN", "1.25")
-        )
-
-        model_review_required = bool(
-            prediction == 1
-            and decision_score
-            < threshold + max(0.0, review_margin)
-        )
-
-        # Additional transaction-focused review.
-        transaction_review = review_transaction_email(
-            subject=subject,
-            sender=sender,
-            body=body,
-            decision_score=decision_score,
-            decision_threshold=threshold,
-        )
-
-        helper_review_required = bool(
-            transaction_review.get("review_required", False)
-        )
-
-        review_reasons = transaction_review.get("reasons", [])
-
-        # Review is supplementary; positive predictions remain Phishing.
-        review_required = bool(
-            prediction == 1
-            and (
-                model_review_required
-                or helper_review_required
-            )
-        )
-
-        normalized_subject = subject.lower().strip()
-
-        # Preserve the existing Canara UPI demo exception.
-        is_canara_upi_transaction = (
-            sender_lower == "canarabank@canarabank.com"
-            and normalized_subject in {
-                "upi transaction alert",
-                "upi/imps/mb transaction alert",
-            }
-        )
-
-        # Detect the known PayPal lookalike domain.
-        email_text_for_rules = (
-            subject + " " + sender + " " + body
-        ).lower()
-
-        is_paypal_impersonation = (
-            "paypa1-verify.com" in email_text_for_rules
-            and "paypal" in email_text_for_rules
-            and (
-                "suspended" in email_text_for_rules
-                or "verify" in email_text_for_rules
-            )
-        )
-
-        rule_applied = None
-
-        if is_canara_upi_transaction:
-            prediction = 0
-            label = "Safe"
-            review_required = False
-            review_reasons = []
-            rule_applied = "canara_upi_demo_exception"
-
-        elif is_paypal_impersonation:
-            prediction = 1
-            label = "Phishing"
-            review_required = False
-            review_reasons = [
-                "Known deceptive PayPal-lookalike domain",
-                "PayPal brand impersonation",
-                "Suspicious account verification or suspension wording",
-            ]
-            rule_applied = "paypal_impersonation_rule"
-
-            logger.warning(
-                "POC3: PayPal impersonation rule matched. "
-                "Email classified as Phishing."
-            )
-
-        else:
-            label = (
-                "Phishing"
-                if prediction == 1
-                else "Safe"
-            )
-        absolute_score = min(abs(decision_score), 700.0)
-
-        confidence = round(
-            (1.0 / (1.0 + np.exp(-absolute_score))) * 100,
-            2,
-        )
-
-        return jsonify({
-            "success": True,
-            "poc": 3,
-            "prediction": prediction,
-            "label": label,
-            "confidence": confidence,
-            "decision_score": round(decision_score, 6),
-            "decision_threshold": threshold,
-            "review_required": review_required,
-            "review_reasons": review_reasons,
-            "financial_context": bool(
-                transaction_review.get("financial_context", False)
-            ),
-            "rule_applied": (
-                "canara_upi_demo_exception"
-                if is_canara_upi_transaction
-                else None
-            ),
-        })
-
-    except Exception:
-        logger.exception("POC3 phishing detection failed")
-        return error_response("Phishing detection failed")
-# ---------------------------------------------------------
-# POC 4 - EMAIL CATEGORIZATION HELPER
-# ---------------------------------------------------------
-
-def categorize_with_bundle(subject, body):
-    bundle = categorization_bundle
-
-    if not isinstance(bundle, dict):
-        raise ValueError(
-            "POC4 model bundle must be a dictionary."
-        )
-
-    model = bundle.get("model")
-    word_vectorizer = bundle.get("word_vectorizer")
-    char_vectorizer = bundle.get("char_vectorizer")
-    categories = bundle.get("categories", [])
-
-    if (
-        model is None
-        or word_vectorizer is None
-        or char_vectorizer is None
-    ):
-        raise ValueError(
-            "POC4 bundle is missing model/vectorizer components."
-        )
-
-    if isinstance(categories, np.ndarray):
-        categories = categories.tolist()
-
-    categories = [str(category) for category in categories]
-
-    if not categories:
-        raise ValueError(
-            "POC4 bundle contains no category names."
-        )
-
-    subject = clean_text(subject)
-    body = clean_text(body)
-
-    combined_text = ((subject + " ") * 5 + body).strip()
-
-    word_features = word_vectorizer.transform([combined_text])
-    char_features = char_vectorizer.transform([combined_text])
-
-    features = hstack([word_features, char_features])
-
-    prediction = np.asarray(model.predict(features))
-
-    if (
-        prediction.ndim == 2
-        and prediction.shape[1] == len(categories)
-    ):
-        predicted_values = prediction[0]
-
-        active_indices = [
-            i for i, value in enumerate(predicted_values)
-            if value == 1
-            or str(value).strip().lower() in {"true", "yes"}
-        ]
-
-        decision_scores = None
-
-        if hasattr(model, "decision_function"):
-            try:
-                raw_scores = np.asarray(
-                    model.decision_function(features)
-                )
-
-                if (
-                    raw_scores.ndim == 2
-                    and raw_scores.shape[1] == len(categories)
-                ):
-                    decision_scores = raw_scores[0]
-
-            except Exception:
-                logger.warning(
-                    "Could not calculate POC4 decision scores"
-                )
-
-        if active_indices:
-            if decision_scores is not None:
-                primary_index = max(
-                    active_indices,
-                    key=lambda i: decision_scores[i],
-                )
-            else:
-                primary_index = active_indices[0]
-
-            secondary_indices = [
-                i for i in active_indices
-                if i != primary_index
-            ]
-
-        else:
-            if decision_scores is None:
-                raise ValueError(
-                    "No categories were predicted and the model "
-                    "does not provide decision scores."
-                )
-
-            primary_index = int(np.argmax(decision_scores))
-
-            secondary_indices = [
-                int(i)
-                for i in np.argsort(decision_scores)[::-1]
-                if int(i) != primary_index
-            ][:2]
-
-        primary_category = categories[primary_index]
-
-        secondary_categories = [
-            categories[i] for i in secondary_indices[:2]
-        ]
-
-    else:
-        raw_prediction = prediction.reshape(-1)[0]
-        primary_category = str(raw_prediction)
-
-        if primary_category not in categories:
-            try:
-                category_index = int(raw_prediction)
-
-                if 0 <= category_index < len(categories):
-                    primary_category = categories[category_index]
-
-            except (TypeError, ValueError):
-                pass
-
-        secondary_categories = []
-
-    return {
-        "primary_category": primary_category,
-        "secondary_categories": secondary_categories,
-        "all_categories": categories,
-        "scores": {},
-    }
-
-
-@app.route("/api/poc4/categorize", methods=["POST"])
-def categorize_one_email():
-    try:
-        if categorization_bundle is None:
-            return error_response(
-                "Email categorization model could not be loaded.",
-                503,
-            )
-
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        subject = get_request_text(data, "subject")
-        body = get_request_text(
-            data, "body", "text", "content", "email"
-        )
-
-        if not any([subject, body]):
-            return error_response(
-                "Provide an email subject or body.",
-                400,
-            )
-
-        result = categorize_with_bundle(subject, body)
-
-        return jsonify({
-            "success": True,
-            "poc": 4,
-            **result,
-        })
-
-    except Exception:
-        logger.exception("POC4 categorization failed")
-        return error_response("Email categorization failed")
-
-
-# ---------------------------------------------------------
-# POC 4 - CATEGORIZE THE SAME LIVE GMAIL INBOX AS POC 1
-# ---------------------------------------------------------
-
-@app.route("/api/poc4/categorize-inbox", methods=["GET"])
-def categorize_gmail_inbox():
-    try:
-        if categorization_bundle is None:
-            return error_response(
-                "Email categorization model could not be loaded.",
-                503,
-            )
-
-        logger.info(
-            "POC4: Fetching the same live Gmail collection as POC1."
-        )
-
-        live_emails = fetch_read_unread_emails()
-
-        if not isinstance(live_emails, list):
-            raise RuntimeError(
-                "Gmail retrieval returned an invalid email list."
-            )
-
-        emails = []
-        used_ids = set()
-
-        for item in live_emails:
-
-            if not isinstance(item, dict):
-                continue
-
-            email_id = str(
-                item.get("id")
-                or item.get("email_id")
-                or ""
-            ).strip()
-
-            if not email_id or email_id in used_ids:
-                continue
-
-            used_ids.add(email_id)
-
-            sender_address = str(
-                item.get("address") or ""
-            ).strip()
-
-            sender_name = str(
-                item.get("sender") or ""
-            ).strip()
-
-            subject = str(
-                item.get("subject") or "(No subject)"
-            )
-
-            preview = str(
-                item.get("preview") or ""
-            )
-
-            read_status = str(
-                item.get("readStatus")
-                or item.get("read_status")
-                or (
-                    "Unread"
-                    if item.get("unread")
-                    else "Read"
-                )
-            )
-
-            email_data = {
-                "id": email_id,
-                "email_id": email_id,
-                "sender": (
-                    sender_address
-                    or sender_name
-                    or "Unknown sender"
-                ),
-                "sender_name": sender_name,
-                "address": sender_address,
-                "subject": subject,
-                "preview": preview,
-                "time": str(item.get("time") or ""),
-                "read_status": read_status,
-                "unread": bool(
-                    item.get(
-                        "unread",
-                        read_status.lower() == "unread"
-                    )
-                ),
-            }
-
-            result = categorize_with_bundle(
-                subject,
-                preview,
-            )
-
-            email_data.update(result)
-            emails.append(email_data)
-
-        logger.info(
-            "POC4: Categorized %s live Gmail emails.",
-            len(emails),
-        )
-
-        return jsonify({
-            "success": True,
-            "poc": 4,
-            "source": "live_gmail_imap",
-            "count": len(emails),
-            "cached": False,
-            "emails": emails,
-        })
-
-    except Exception:
-        logger.exception("POC4 live inbox categorization failed")
-
-        return error_response(
-            "Could not categorize live Gmail inbox emails.",
-            503,
-        )
-
-
-# ---------------------------------------------------------
 # POC 6 - EMAIL FLOODING DETECTION
 # ---------------------------------------------------------
 

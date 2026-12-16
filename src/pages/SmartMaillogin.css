@@ -437,3 +437,28 @@ html[data-theme="dark"] .security-footer {
     font-size: 25px;
   }
 }
+
+/* ==========================================
+   PHISHSENSE - LOGIN PRESENTATION TYPOGRAPHY
+   ========================================== */
+
+.login-page .brand h1 { font-size: 24px; }
+.login-content h2 { font-size: 28px; }
+.login-content .subtitle { font-size: 15px; }
+.login-content form > label { font-size: 15px; }
+.login-content form > input,
+.password-input-wrapper input { font-size: 15px; }
+.toggle-password,
+.forgot-password { font-size: 14px; }
+.remember-me { font-size: 14px; }
+.sign-in-button { font-size: 16px; }
+.create-account { font-size: 15px; }
+.login-message { font-size: 14px; }
+.security-footer { font-size: 13px; }
+
+@media (max-width: 480px) {
+  .login-page .brand h1 { font-size: 22px; }
+  .login-content h2 { font-size: 26px; }
+}
+
+/* END LOGIN PRESENTATION TYPOGRAPHY */

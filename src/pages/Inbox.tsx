@@ -1,3 +1,4 @@
+import { API_BASE } from "../api";
 
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -53,7 +54,7 @@ type InboxProps = {
   onOpenEmail: (email: InboxEmail) => Promise<InboxEmail>;
 };
 
-const API_BASE = `https://${window.location.hostname}:5000`;
+
 const STARRED_KEY = "smartmail_starred_ids";
 const TRASH_KEY = "smartmail_trashed_ids";
 

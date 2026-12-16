@@ -38,3 +38,51 @@ app_before*.py
 app_broken*.py
 app_short_backup.py
 app_code_backup.txt
+
+# Local email test exports and responses
+email.body.html
+email_gmail.html
+phishing.html
+poc1.html
+poc1_response*.json
+poc3_test.json
+poc3_route.txt
+
+# Local debugging and recovery files
+classification_flow.txt
+classification_review.txt
+classification_routes.txt
+App_before_dual_integration.txt
+app_before_full_replacement.txt
+app_before_integration.txt
+app.py.before-*
+app.py.damaged-*
+app.py.poc3-backup
+src/*.before-*
+src/pages/*.before-*
+
+# Accidental PowerShell console artifacts
+app_before_full_replacement.txt
+app_before_integration.txt
+app.py.before-*
+app.py.damaged-*
+app.py.poc3-backup
+src/*.before-*
+src/pages/*.before-*
+($content, $pattern).Count -ne 1) {
+e state missing. File not changed.
+rcpagesInbox.tsx*
+app.tsx
+apptsx.html
+poc1_email_status_backup.py
+src/App_before_1508_fix.tsx
+fix_frontend_batch.py
+update_frontend_batch.py
+update_poc2_poc3.py
+path.txt
+src/pages/sir_poc_standalone_v2/poc2_gmail_spam_ham_expansion/20261110T135403Z/*.csv
+src/pages/sir_poc_standalone_v2/poc2_gmail_spam_ham_expansion/20261110T135403Z/*.md
+src/pages/sir_poc_standalone_v2/poc2_gmail_spam_ham_expansion/20261110T135403Z/*.json
+src/pages/sir_poc_standalone_v2/poc2_gmail_spam_ham_expansion/20261110T135403Z/build_and_train.py
+add_batch_endpoint.py
+remove_poc3_gmail.py

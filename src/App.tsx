@@ -1,5 +1,6 @@
-﻿
+import { API_BASE } from "./api";
 import "./App.css";
+
 import { useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
@@ -39,7 +40,19 @@ type DashboardView =
   | "Phishing Emails";
 
 type EmailStatus = "Safe" | "Spam" | "Unclassified";
-type PhishingStatus = "Phishing" | "Legitimate" | "Review" | "Unclassified";
+type PhishingStatus =
+  | "Phishing"
+  | "Legitimate"
+  | "Review"
+  | "Unclassified";
+
+type AuthUser = {
+  user_id?: number | string;
+  id?: number | string;
+  name?: string;
+  email?: string;
+  [key: string]: unknown;
+};
 
 export type SharedInboxEmail = {
   id: string;
@@ -56,87 +69,92 @@ export type SharedInboxEmail = {
 
 type SelectedEmail = SharedInboxEmail;
 
-const API_BASE = "https://127.0.0.1:5000";
+type GmailSnapshot = {
+  userId: string;
+  fetchedAt: number;
+  emails: SelectedEmail[];
+};
 
-const EMAIL_CACHE_KEY = "smartmail_classified_emails_v6";
 const EMAIL_CACHE_VERSION = "6";
 
-const LEGACY_CACHE_KEYS = [
-  "smartmail_classified_emails_v2",
-  "smartmail_classified_emails_v3",
-  "smartmail_classified_emails_v4",
-];
+// Reuse Gmail headers briefly when navigating between pages.
+// Manual refresh bypasses this cache.
+const GMAIL_SNAPSHOT_TTL = 60 * 1000;
 
-function readCachedEmails(): SelectedEmail[] {
+const BODY_FETCH_BATCH_SIZE = 200;
+const CLASSIFICATION_BATCH_SIZE = 10;
+
+const getUserCacheKey = (userId: string) =>
+  `smartmail_classified_emails_v${EMAIL_CACHE_VERSION}_user_${userId}`;
+
+const getUserScanKey = (userId: string) =>
+  `smartmail_scan_results_user_${userId}`;
+
+function readCachedEmails(userId: string): SelectedEmail[] {
   try {
-    const saved = localStorage.getItem(EMAIL_CACHE_KEY);
+    const saved = localStorage.getItem(getUserCacheKey(userId));
+
     if (!saved) return [];
 
     const parsed = JSON.parse(saved);
+
     if (!Array.isArray(parsed)) return [];
 
     return parsed.map((email: any) => ({
-      ...email,
+      id: String(email.id ?? ""),
       status: email.status ?? "Unclassified",
-      phishingStatus: email.phishingStatus ?? "Unclassified",
+      phishingStatus:
+        email.phishingStatus ?? "Unclassified",
+      sender: email.sender ?? "",
+      address: email.address ?? "",
+      subject: email.subject ?? "",
+      preview: email.preview ?? "",
+      time: email.time ?? "",
     }));
   } catch {
     return [];
   }
 }
 
-// Store classification metadata only.
-// Full email bodies remain in memory but are never written to this cache.
-function saveCachedEmails(emails: SelectedEmail[]) {
+// Store only classification information.
+// Email headers and bodies are retrieved separately.
+function saveCachedEmails(
+  userId: string,
+  emails: SelectedEmail[]
+) {
   try {
-    const storageSafeEmails = emails.map((email) => ({
-      id: email.id,
-      sender: email.sender,
-      address: email.address,
-      subject: email.subject,
-      preview: String(email.preview ?? "").slice(0, 300),
-      time: email.time,
-      unread: email.unread,
+    const compactEmails = emails.map((email) => ({
+      id: String(email.id),
       status: email.status ?? "Unclassified",
-      phishingStatus: email.phishingStatus ?? "Unclassified",
+      phishingStatus:
+        email.phishingStatus ?? "Unclassified",
     }));
 
-    try {
-      localStorage.setItem(
-        EMAIL_CACHE_KEY,
-        JSON.stringify(storageSafeEmails)
-      );
-    } catch (error) {
-      console.warn(
-        "Classification cache is full. Retrying without previews:",
-        error
-      );
-
-      const compactEmails = storageSafeEmails.map(
-        ({ preview, ...email }) => email
-      );
-
-      localStorage.setItem(
-        EMAIL_CACHE_KEY,
-        JSON.stringify(compactEmails)
-      );
-    }
-
     localStorage.setItem(
-      "smartmail_classification_version",
-      EMAIL_CACHE_VERSION
+      getUserCacheKey(userId),
+      JSON.stringify(compactEmails)
     );
 
     window.dispatchEvent(
       new Event("smartmail-classifications-updated")
     );
   } catch (error) {
-    console.error("Could not save classification results:", error);
+    console.error(
+      "Could not save compact classification cache:",
+      error
+    );
   }
 }
 
 function App() {
   const [page, setPage] = useState("Login");
+
+  const [currentUser, setCurrentUser] =
+    useState<AuthUser | null>(null);
+
+  const activeUserIdRef = useRef<string | null>(null);
+
+  const gmailSnapshotRef = useRef<GmailSnapshot | null>(null);
 
   const [isDarkMode, setIsDarkMode] = useState(() => {
     try {
@@ -152,40 +170,95 @@ function App() {
   const [selectedRecentEmail, setSelectedRecentEmail] =
     useState<SelectedEmail | null>(null);
 
-  const [gmailEmails, setGmailEmails] = useState<SelectedEmail[]>([]);
+  const [gmailEmails, setGmailEmails] =
+    useState<SelectedEmail[]>([]);
 
   const [classifiedEmails, setClassifiedEmails] =
-    useState<SelectedEmail[]>(() => readCachedEmails());
+    useState<SelectedEmail[]>([]);
 
-  const [showAccountMenu, setShowAccountMenu] = useState(false);
-  const [isLoadingEmails, setIsLoadingEmails] = useState(false);
+  const [showAccountMenu, setShowAccountMenu] =
+    useState(false);
+
+  const [isLoadingEmails, setIsLoadingEmails] =
+    useState(false);
+
   const [emailError, setEmailError] = useState("");
 
-  const [hasLoadedEmails, setHasLoadedEmails] = useState(
-    () => readCachedEmails().length > 0
-  );
+  const [hasLoadedEmails, setHasLoadedEmails] =
+    useState(false);
 
   const [isLoadingNotifications, setIsLoadingNotifications] =
     useState(false);
 
-  const [notificationError, setNotificationError] = useState("");
+  const [notificationError, setNotificationError] =
+    useState("");
 
-  const classificationPromiseRef =
-    useRef<Promise<SelectedEmail[]> | null>(null);
+  const classificationPromiseRef = useRef<{
+    userId: string;
+    promise: Promise<SelectedEmail[]>;
+  } | null>(null);
+
+  const isActiveUser = (userId: string) =>
+    activeUserIdRef.current === userId;
 
   useEffect(() => {
     const theme = isDarkMode ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", theme);
+
+    document.documentElement.setAttribute(
+      "data-theme",
+      theme
+    );
 
     try {
       localStorage.setItem("smartmail_theme", theme);
     } catch (error) {
-      console.error("Could not save theme preference:", error);
+      console.error(
+        "Could not save theme preference:",
+        error
+      );
     }
   }, [isDarkMode]);
 
-  const fetchGmailEmails = async (): Promise<SelectedEmail[]> => {
-    const response = await fetch(`${API_BASE}/api/poc1/emails`);
+  // -------------------------------------------------------
+  // GMAIL EMAIL RETRIEVAL
+  // -------------------------------------------------------
+
+  const fetchGmailEmails = async (
+    userId: string,
+    forceRefresh = false
+  ): Promise<SelectedEmail[]> => {
+    if (!isActiveUser(userId)) {
+      throw new Error(
+        "Your active account changed. Please sign in again."
+      );
+    }
+
+    const snapshot = gmailSnapshotRef.current;
+
+    // Reuse recent headers for normal page navigation.
+    if (
+      !forceRefresh &&
+      snapshot &&
+      snapshot.userId === userId &&
+      Date.now() - snapshot.fetchedAt < GMAIL_SNAPSHOT_TTL
+    ) {
+      console.log(
+        "Using recent Gmail header snapshot:",
+        snapshot.emails.length
+      );
+
+      setGmailEmails(snapshot.emails);
+
+      return snapshot.emails;
+    }
+
+    const response = await fetch(
+      `${API_BASE}/api/poc1/emails`,
+      {
+        credentials: "include",
+        cache: "no-store",
+      }
+    );
 
     if (!response.ok) {
       throw new Error(
@@ -196,35 +269,78 @@ function App() {
     const data = await response.json();
 
     if (!Array.isArray(data.emails)) {
-      throw new Error("Gmail returned an invalid email response.");
+      throw new Error(
+        "Gmail returned an invalid email response."
+      );
     }
 
     const emails: SelectedEmail[] = data.emails.map(
       (email: any, index: number) => ({
-        id: String(email.id ?? email.email_id ?? index),
-        sender: email.sender ?? email.sender_name ?? "Unknown Sender",
+        id: String(
+          email.id ?? email.email_id ?? index
+        ),
+        sender:
+          email.sender ??
+          email.sender_name ??
+          "Unknown Sender",
         address: email.address ?? "",
         subject: email.subject ?? "(No subject)",
         preview: email.preview ?? "",
         time: email.time ?? "",
         unread:
           email.unread === true ||
-          String(email.read_status ?? "").toLowerCase() === "unread" ||
-          String(email.readStatus ?? "").toLowerCase() === "unread",
+          String(email.read_status ?? "").toLowerCase() ===
+            "unread" ||
+          String(email.readStatus ?? "").toLowerCase() ===
+            "unread",
         status: "Unclassified",
         phishingStatus: "Unclassified",
       })
     );
 
+    if (!isActiveUser(userId)) {
+      throw new Error(
+        "Your active account changed. Please sign in again."
+      );
+    }
+
+    gmailSnapshotRef.current = {
+      userId,
+      fetchedAt: Date.now(),
+      emails,
+    };
+
     setGmailEmails(emails);
+
+    console.log("GMAIL EMAILS LOADED:", {
+      userId,
+      count: emails.length,
+      forceRefresh,
+    });
+
     return emails;
   };
+
+  // -------------------------------------------------------
+  // EMAIL DETAILS
+  // -------------------------------------------------------
 
   const fetchEmailDetails = async (
     email: SelectedEmail
   ): Promise<SelectedEmail> => {
+    const userId = activeUserIdRef.current;
+
+    if (!userId) {
+      throw new Error("Please sign in again.");
+    }
+
     const response = await fetch(
-      `${API_BASE}/api/poc1/emails/${encodeURIComponent(email.id)}`
+      `${API_BASE}/api/poc1/emails/${encodeURIComponent(
+        email.id
+      )}`,
+      {
+        credentials: "include",
+      }
     );
 
     if (!response.ok) {
@@ -233,6 +349,12 @@ function App() {
 
     const data = await response.json();
     const details = data.email ?? data;
+
+    if (!isActiveUser(userId)) {
+      throw new Error(
+        "Your active account changed. Please try again."
+      );
+    }
 
     return {
       ...email,
@@ -246,9 +368,13 @@ function App() {
     };
   };
 
-  // POC2 and POC3 are independent.
-  // POC2 alone controls Safe/Spam placement.
-  // POC3 alone controls phishing warnings.
+  // -------------------------------------------------------
+  // POC2 AND POC3 CLASSIFICATION
+  // -------------------------------------------------------
+
+  // POC2 controls Safe / Spam.
+  // POC3 independently controls Phishing / Legitimate / Review.
+
   const classifyEmail = async (
     email: SelectedEmail,
     bodyText: string
@@ -271,17 +397,25 @@ function App() {
       body: bodyText,
     };
 
-    const requestDetection = async (endpoint: string) => {
-      const response = await fetch(`${API_BASE}${endpoint}`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-      });
+    const requestDetection = async (
+      endpoint: string
+    ) => {
+      const response = await fetch(
+        `${API_BASE}${endpoint}`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
 
       if (!response.ok) {
-        throw new Error(`${endpoint} returned HTTP ${response.status}.`);
+        throw new Error(
+          `${endpoint} returned HTTP ${response.status}.`
+        );
       }
 
       const result = await response.json();
@@ -289,7 +423,9 @@ function App() {
       if (result?.success === false) {
         throw new Error(
           `${endpoint} returned an unsuccessful result: ${
-            result?.message ?? result?.error ?? "Unknown error"
+            result?.message ??
+            result?.error ??
+            "Unknown error"
           }`
         );
       }
@@ -297,14 +433,15 @@ function App() {
       return result;
     };
 
-    const [poc2Outcome, poc3Outcome] = await Promise.allSettled([
-      requestDetection("/api/poc2/detect"),
-      requestDetection("/api/poc3/detect"),
-    ]);
+    const [poc2Outcome, poc3Outcome] =
+      await Promise.allSettled([
+        requestDetection("/api/poc2/detect"),
+        requestDetection("/api/poc3/detect"),
+      ]);
 
-    // POC2: Spam / Ham. Only this result controls folder placement.
     let status: EmailStatus = "Unclassified";
 
+    // POC2
     if (poc2Outcome.status === "fulfilled") {
       const result = poc2Outcome.value;
 
@@ -328,7 +465,9 @@ function App() {
           ? Number.NaN
           : Number(rawClassId);
 
-      if (["spam", "junk", "1"].includes(label)) {
+      if (
+        ["spam", "junk", "1"].includes(label)
+      ) {
         status = "Spam";
       } else if (
         [
@@ -349,7 +488,7 @@ function App() {
 
       if (status === "Unclassified") {
         console.error(
-          `POC2 returned an unrecognized classification for ${email.subject}:`,
+          "POC2 returned an unrecognized result:",
           result
         );
       }
@@ -360,9 +499,10 @@ function App() {
       );
     }
 
-    // POC3: Phishing / Legitimate. Never changes POC2 placement.
-    let phishingStatus: PhishingStatus = "Unclassified";
+    let phishingStatus: PhishingStatus =
+      "Unclassified";
 
+    // POC3
     if (poc3Outcome.status === "fulfilled") {
       const result = poc3Outcome.value;
 
@@ -382,16 +522,15 @@ function App() {
         result?.predicted_class;
 
       const prediction =
-        rawPrediction === undefined || rawPrediction === null
+        rawPrediction === undefined ||
+        rawPrediction === null
           ? Number.NaN
           : Number(rawPrediction);
 
       if (
-        [
-          "review",
-          "needs review",
-          "needs_review",
-        ].includes(label)
+        ["review", "needs review", "needs_review"].includes(
+          label
+        )
       ) {
         phishingStatus = "Review";
       } else if (
@@ -425,7 +564,7 @@ function App() {
 
       if (phishingStatus === "Unclassified") {
         console.warn(
-          `POC3 did not return a confirmed phishing/legitimate result for ${email.subject}:`,
+          "POC3 returned an unconfirmed result:",
           result
         );
       }
@@ -443,18 +582,127 @@ function App() {
     };
   };
 
-  const loadClassifiedEmails = async (): Promise<void> => {
-    if (classificationPromiseRef.current) {
+  // -------------------------------------------------------
+  // SCAN RESULTS STORAGE
+  // -------------------------------------------------------
+
+  const saveScanResults = (
+    userId: string,
+    results: SelectedEmail[]
+  ) => {
+    const scanCacheKey = getUserScanKey(userId);
+
+    // Keep the existing threat fields for SpamPhishing.
+    // Bodies are deliberately excluded.
+    const compactScanResults = results
+      .filter(
+        (email) =>
+          email.status !== "Unclassified" ||
+          email.phishingStatus !== "Unclassified"
+      )
+      .map((email) => ({
+        email_id: String(email.id),
+        scanned: true,
+        status: email.status,
+        phishing_status:
+          email.phishingStatus ?? "Unclassified",
+        is_phishing:
+          email.phishingStatus === "Phishing",
+        threat: {
+          id: String(email.id),
+          sender: String(
+            email.sender ?? ""
+          ).slice(0, 80),
+          subject: String(
+            email.subject ?? ""
+          ).slice(0, 120),
+          type: email.status,
+          email: String(
+            email.address ?? ""
+          ).slice(0, 100),
+          body: String(
+            email.preview ?? ""
+          ).slice(0, 80),
+          time: String(
+            email.time ?? ""
+          ).slice(0, 40),
+        },
+      }));
+
+    try {
+      localStorage.setItem(
+        scanCacheKey,
+        JSON.stringify(compactScanResults)
+      );
+    } catch (error) {
+      console.warn(
+        "Scan cache is full. Retrying with smaller data.",
+        error
+      );
+
+      try {
+        // Retry with classification information only.
+        const smallerScanResults = compactScanResults.map(
+          (email) => ({
+            email_id: email.email_id,
+            scanned: email.scanned,
+            status: email.status,
+            phishing_status: email.phishing_status,
+            is_phishing: email.is_phishing,
+          })
+        );
+
+        localStorage.removeItem(scanCacheKey);
+
+        localStorage.setItem(
+          scanCacheKey,
+          JSON.stringify(smallerScanResults)
+        );
+      } catch (retryError) {
+        console.error(
+          "Could not save scan cache. Classifications remain available in the application.",
+          retryError
+        );
+      }
+    }
+  };
+
+  // -------------------------------------------------------
+  // LOAD AND CLASSIFY EMAILS
+  // -------------------------------------------------------
+
+  const loadClassifiedEmails = async (
+    forceGmailRefresh = false
+  ): Promise<void> => {
+    const userId = activeUserIdRef.current;
+
+    if (!userId) {
+      setEmailError(
+        "Please sign in to your PhishSense account."
+      );
+      return;
+    }
+
+    const existingScan = classificationPromiseRef.current;
+
+    if (
+      existingScan?.userId === userId
+    ) {
       setIsLoadingEmails(true);
 
       try {
-        const results = await classificationPromiseRef.current;
-        setClassifiedEmails(results);
-        setHasLoadedEmails(true);
+        const results = await existingScan.promise;
+
+        if (isActiveUser(userId)) {
+          setClassifiedEmails(results);
+          setHasLoadedEmails(true);
+        }
       } catch (error) {
         console.error(error);
       } finally {
-        setIsLoadingEmails(false);
+        if (isActiveUser(userId)) {
+          setIsLoadingEmails(false);
+        }
       }
 
       return;
@@ -463,52 +711,53 @@ function App() {
     setIsLoadingEmails(true);
     setEmailError("");
 
-    const scanPromise = (async (): Promise<SelectedEmail[]> => {
-      const freshEmails = await fetchGmailEmails();
-      const cachedEmails = readCachedEmails();
-
-      try {
-        const legacyCachesFound = LEGACY_CACHE_KEYS.filter((key) =>
-          localStorage.getItem(key)
-        );
-
-        if (legacyCachesFound.length > 0) {
-          console.info(
-            "Legacy classification caches were found and left untouched. " +
-              "Current results are being generated in the v6 cache:",
-            legacyCachesFound
-          );
-        }
-      } catch (error) {
-        console.warn("Could not inspect legacy classification caches:", error);
-      }
-
-      const cachedById = new Map(
-        cachedEmails.map((email) => [email.id, email])
+    const scanPromise = (async (): Promise<
+      SelectedEmail[]
+    > => {
+      const freshEmails = await fetchGmailEmails(
+        userId,
+        forceGmailRefresh
       );
 
-      const alreadyClassified: SelectedEmail[] = freshEmails
-        .filter((email) => cachedById.has(email.id))
-        .map((email): SelectedEmail => {
-          const cached = cachedById.get(email.id)!;
+      if (!isActiveUser(userId)) return [];
 
-          return {
-            ...email,
-            ...cached,
-            sender: email.sender,
-            address: email.address,
-            subject: email.subject,
-            time: email.time,
-            unread: email.unread,
-            phishingStatus:
-              cached.phishingStatus ?? "Unclassified",
-          };
-        })
-        .filter(
-          (email) =>
-            email.status !== "Unclassified" &&
-            email.phishingStatus !== "Unclassified"
-        );
+      const cachedEmails = readCachedEmails(userId);
+
+      const cachedById = new Map(
+        cachedEmails.map((email) => [
+          email.id,
+          email,
+        ])
+      );
+
+      // Reuse only emails that have both classifications.
+      const alreadyClassified: SelectedEmail[] =
+        freshEmails
+          .filter((email) =>
+            cachedById.has(email.id)
+          )
+          .map((email): SelectedEmail => {
+            const cached = cachedById.get(email.id)!;
+
+            return {
+              ...email,
+              ...cached,
+              sender: email.sender,
+              address: email.address,
+              subject: email.subject,
+              preview: email.preview,
+              time: email.time,
+              unread: email.unread,
+              phishingStatus:
+                cached.phishingStatus ??
+                "Unclassified",
+            };
+          })
+          .filter(
+            (email) =>
+              email.status !== "Unclassified" &&
+              email.phishingStatus !== "Unclassified"
+          );
 
       const classifiedIds = new Set(
         alreadyClassified.map((email) => email.id)
@@ -518,24 +767,56 @@ function App() {
         (email) => !classifiedIds.has(email.id)
       );
 
-      let results: SelectedEmail[] = [...alreadyClassified];
+      let results: SelectedEmail[] = [
+        ...alreadyClassified,
+      ];
 
-      setClassifiedEmails(results);
-      saveCachedEmails(results);
+      // Show Gmail headers immediately.
+      // Do not make the user wait for all classifications.
+      const updateDisplayedEmails = (
+        classified: SelectedEmail[]
+      ) => {
+        const classifiedById = new Map(
+          classified.map((email) => [
+            email.id,
+            email,
+          ])
+        );
+
+        if (isActiveUser(userId)) {
+          setClassifiedEmails(
+            freshEmails.map(
+              (email) =>
+                classifiedById.get(email.id) ?? email
+            )
+          );
+        }
+      };
+
+      if (isActiveUser(userId)) {
+        updateDisplayedEmails(results);
+
+        setHasLoadedEmails(true);
+        setIsLoadingEmails(false);
+      }
+
+      saveCachedEmails(userId, results);
+
+      // ---------------------------------------------------
+      // FETCH BODIES ONLY FOR EMAILS NEEDING CLASSIFICATION
+      // ---------------------------------------------------
 
       if (emailsToClassify.length > 0) {
-        let bodyMap: Record<string, string> = {};
+        const bodyMap: Record<string, string> = {};
 
         try {
-          // The backend accepts up to 251 UIDs per request.
-          // Use 200 per request to stay below that limit.
-          const BODY_FETCH_BATCH_SIZE = 200;
-
           for (
             let index = 0;
             index < emailsToClassify.length;
             index += BODY_FETCH_BATCH_SIZE
           ) {
+            if (!isActiveUser(userId)) return [];
+
             const uidBatch = emailsToClassify.slice(
               index,
               index + BODY_FETCH_BATCH_SIZE
@@ -545,11 +826,14 @@ function App() {
               `${API_BASE}/api/poc1/emails/batch-bodies`,
               {
                 method: "POST",
+                credentials: "include",
                 headers: {
                   "Content-Type": "application/json",
                 },
                 body: JSON.stringify({
-                  uids: uidBatch.map((email) => email.id),
+                  uids: uidBatch.map(
+                    (email) => email.id
+                  ),
                 }),
               }
             );
@@ -572,19 +856,11 @@ function App() {
               );
             }
 
-            Object.assign(bodyMap, bodyData.bodies);
-
-            console.info(
-              `Retrieved email bodies: ${Math.min(
-                index + BODY_FETCH_BATCH_SIZE,
-                emailsToClassify.length
-              )}/${emailsToClassify.length}`
+            Object.assign(
+              bodyMap,
+              bodyData.bodies
             );
           }
-
-          console.info(
-            `Successfully retrieved ${Object.keys(bodyMap).length} email bodies.`
-          );
         } catch (error) {
           console.error(
             "Batch email body retrieval failed:",
@@ -592,93 +868,241 @@ function App() {
           );
         }
 
-        // Keep the existing POC2/POC3 classification batch size.
-        const batchSize = 10;
+        // -------------------------------------------------
+        // CLASSIFY IN SMALL BATCHES
+        // -------------------------------------------------
 
         for (
           let index = 0;
           index < emailsToClassify.length;
-          index += batchSize
+          index += CLASSIFICATION_BATCH_SIZE
         ) {
+          if (!isActiveUser(userId)) return [];
+
           const batch = emailsToClassify.slice(
             index,
-            index + batchSize
+            index + CLASSIFICATION_BATCH_SIZE
           );
 
-          const batchResults: SelectedEmail[] = await Promise.all(
+          const batchResults = await Promise.all(
             batch.map((email) =>
-              classifyEmail(email, String(bodyMap[email.id] ?? ""))
+              classifyEmail(
+                email,
+                String(bodyMap[email.id] ?? "")
+              )
             )
           );
 
+          if (!isActiveUser(userId)) return [];
+
           results = [...results, ...batchResults];
 
-          // Only metadata is persisted by saveCachedEmails().
-          saveCachedEmails(results);
-          setClassifiedEmails([...results]);
+          saveCachedEmails(userId, results);
+
+          updateDisplayedEmails(results);
         }
       }
 
-      const freshIds = new Set(freshEmails.map((email) => email.id));
-      results = results.filter((email) => freshIds.has(email.id));
+      if (!isActiveUser(userId)) return [];
 
-      saveCachedEmails(results);
-      setClassifiedEmails(results);
+      // Remove emails that no longer exist in the current inbox.
+      const freshIds = new Set(
+        freshEmails.map((email) => email.id)
+      );
+
+      results = results.filter((email) =>
+        freshIds.has(email.id)
+      );
+
+      saveCachedEmails(userId, results);
+      saveScanResults(userId, results);
+
+      setClassifiedEmails(
+        freshEmails.map((email) => {
+          const classified = results.find(
+            (item) => item.id === email.id
+          );
+
+          return classified ?? email;
+        })
+      );
+
       setHasLoadedEmails(true);
 
-      try {
-        // Store short previews in scan history, never full email bodies.
-        localStorage.setItem(
-          "smartmail_scan_results",
-          JSON.stringify(
-            results.map((email) => ({
-              email_id: email.id,
-              scanned:
-                email.status !== "Unclassified" ||
-                email.phishingStatus !== "Unclassified",
-              phishing_status:
-                email.phishingStatus ?? "Unclassified",
-              is_phishing: email.phishingStatus === "Phishing",
-              threat:
-                email.status === "Unclassified"
-                  ? null
-                  : {
-                      id: email.id,
-                      sender: email.sender,
-                      subject: email.subject,
-                      type: email.status,
-                      email: email.address,
-                      body: String(email.preview ?? "").slice(0, 300),
-                      time: email.time,
-                    },
-            }))
-          )
-        );
-      } catch (error) {
-        console.error("Could not save scan results:", error);
-      }
+      console.log("PHISHSENSE CLASSIFICATION COMPLETE:", {
+        userId,
+        gmailCount: freshEmails.length,
+        classifiedCount: results.length,
+        remainingUnclassified:
+          freshEmails.length - results.length,
+      });
 
       return results;
     })();
 
-    classificationPromiseRef.current = scanPromise;
+    classificationPromiseRef.current = {
+      userId,
+      promise: scanPromise,
+    };
 
     try {
       const results = await scanPromise;
-      setClassifiedEmails(results);
-      setHasLoadedEmails(true);
+
+      if (isActiveUser(userId)) {
+        setClassifiedEmails((previous) => {
+          const resultById = new Map(
+            results.map((email) => [
+              email.id,
+              email,
+            ])
+          );
+
+          return previous.map(
+            (email) =>
+              resultById.get(email.id) ?? email
+          );
+        });
+
+        setHasLoadedEmails(true);
+      }
     } catch (error) {
-      console.error("Dashboard email loading failed:", error);
-      setEmailError(
-        error instanceof Error
-          ? error.message
-          : "Unable to load your emails."
+      console.error(
+        "Dashboard email loading failed:",
+        error
       );
+
+      if (isActiveUser(userId)) {
+        setEmailError(
+          error instanceof Error
+            ? error.message
+            : "Unable to load your emails."
+        );
+      }
     } finally {
-      classificationPromiseRef.current = null;
-      setIsLoadingEmails(false);
+      if (
+        classificationPromiseRef.current?.userId ===
+        userId
+      ) {
+        classificationPromiseRef.current = null;
+      }
+
+      if (isActiveUser(userId)) {
+        setIsLoadingEmails(false);
+      }
     }
   };
+
+  // -------------------------------------------------------
+  // GMAIL CONNECTION CHECK
+  // -------------------------------------------------------
+
+  const checkGmailConnection = async (
+    userId: string
+  ): Promise<boolean> => {
+    if (!isActiveUser(userId)) return false;
+
+    const response = await fetch(
+      `${API_BASE}/api/gmail/status`,
+      {
+        method: "GET",
+        credentials: "include",
+        headers: {
+          Accept: "application/json",
+        },
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(
+        `Could not check Gmail connection. Server returned ${response.status}.`
+      );
+    }
+
+    const data = await response.json();
+
+    const connected =
+      data.connected === true ||
+      data.gmail_connected === true ||
+      data.gmailConnected === true ||
+      data.is_connected === true ||
+      data.gmail?.connected === true ||
+      String(data.status ?? "").toLowerCase() ===
+        "connected";
+
+    console.log(
+      "PHISHSENSE GMAIL CONNECTION STATUS:",
+      {
+        userId,
+        connected,
+        gmailAddress:
+          data.email ??
+          data.gmail_address ??
+          data.gmail?.email,
+      }
+    );
+
+    return connected;
+  };
+
+  // -------------------------------------------------------
+  // SIGN OUT
+  // -------------------------------------------------------
+
+  const handleSignOut = async () => {
+    setShowAccountMenu(false);
+
+    const previousUserId = activeUserIdRef.current;
+
+    activeUserIdRef.current = null;
+
+    classificationPromiseRef.current = null;
+    gmailSnapshotRef.current = null;
+
+    setCurrentUser(null);
+    setGmailEmails([]);
+    setClassifiedEmails([]);
+    setSelectedRecentEmail(null);
+    setDashboardView("Dashboard");
+    setHasLoadedEmails(false);
+    setIsLoadingEmails(false);
+    setEmailError("");
+    setNotificationError("");
+    setPage("Login");
+
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/auth/logout`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            Accept: "application/json",
+          },
+        }
+      );
+
+      if (!response.ok) {
+        console.error(
+          "Server logout returned:",
+          response.status
+        );
+      }
+    } catch (error) {
+      console.error(
+        "Could not contact logout endpoint:",
+        error
+      );
+    }
+
+    console.info(
+      "Signed out account:",
+      previousUserId
+    );
+  };
+
+  // -------------------------------------------------------
+  // NOTIFICATIONS
+  // -------------------------------------------------------
 
   const loadNotifications = async () => {
     setPage("Notifications");
@@ -700,32 +1124,244 @@ function App() {
     }
   };
 
+  // Manual refresh bypasses the short-lived Gmail snapshot.
   const handleGlobalRefresh = () => {
     if (page === "Notifications") {
       void loadNotifications();
     } else {
-      void loadClassifiedEmails();
+      void loadClassifiedEmails(true);
     }
   };
 
-  useEffect(() => {
-    const handleLoginSuccess = () => {
-      setPage("Dashboard");
-      setDashboardView("Dashboard");
-      setSelectedRecentEmail(null);
-      setShowAccountMenu(false);
+  // -------------------------------------------------------
+  // RESTORE LOGIN SESSION
+  // -------------------------------------------------------
 
-      loadClassifiedEmails().catch((error) => {
-        console.error("Could not load dashboard emails:", error);
+  useEffect(() => {
+    let mounted = true;
+
+    const activateUser = async (
+      suppliedUser: AuthUser | null,
+      forceSessionLookup = false
+    ) => {
+      let user: AuthUser | null = suppliedUser;
+
+      let rawUserId = user?.user_id ?? user?.id;
+
+      if (
+        forceSessionLookup ||
+        rawUserId === undefined ||
+        rawUserId === null
+      ) {
+        try {
+          const response = await fetch(
+            `${API_BASE}/api/auth/me`,
+            {
+              method: "GET",
+              credentials: "include",
+              headers: {
+                Accept: "application/json",
+              },
+            }
+          );
+
+          if (!response.ok) {
+            throw new Error(
+              `Authentication check failed: HTTP ${response.status}`
+            );
+          }
+
+          const data = await response.json();
+
+          if (
+            data.success !== true ||
+            !data.user
+          ) {
+            throw new Error(
+              "No authenticated user was returned."
+            );
+          }
+
+          user = data.user as AuthUser;
+
+          rawUserId =
+            user.user_id ?? user.id;
+        } catch (error) {
+          console.error(
+            "Could not recover authenticated user:",
+            error
+          );
+
+          if (mounted) {
+            setEmailError(
+              "Your login session could not be restored. Please sign in again."
+            );
+
+            setPage("Login");
+          }
+
+          return;
+        }
+      }
+
+      if (!mounted) return;
+
+      if (
+        rawUserId === undefined ||
+        rawUserId === null
+      ) {
+        console.error(
+          "Authenticated user has no user ID:",
+          user
+        );
+
+        setEmailError(
+          "Your account ID could not be verified."
+        );
+
+        setPage("Login");
+
+        return;
+      }
+
+      const userId = String(rawUserId);
+
+      console.log(
+        "PHISHSENSE AUTHENTICATED USER:",
+        {
+          userId,
+          email: user?.email,
+          name: user?.name,
+        }
+      );
+
+      activeUserIdRef.current = userId;
+
+      classificationPromiseRef.current = null;
+      gmailSnapshotRef.current = null;
+
+      setCurrentUser({
+        ...(user ?? {}),
+        user_id: rawUserId,
       });
+
+      setGmailEmails([]);
+      setClassifiedEmails([]);
+      setSelectedRecentEmail(null);
+      setDashboardView("Dashboard");
+      setShowAccountMenu(false);
+      setHasLoadedEmails(false);
+      setIsLoadingEmails(false);
+      setEmailError("");
+      setNotificationError("");
+
+      // Restore only this account's classification cache.
+      const cached = readCachedEmails(userId);
+
+      if (cached.length > 0) {
+        setClassifiedEmails(cached);
+      }
+
+      try {
+        const gmailConnected =
+          await checkGmailConnection(userId);
+
+        if (
+          !mounted ||
+          !isActiveUser(userId)
+        ) {
+          return;
+        }
+
+        if (gmailConnected) {
+          setPage("Dashboard");
+          setEmailError("");
+
+          void loadClassifiedEmails();
+        } else {
+          setGmailEmails([]);
+          setClassifiedEmails([]);
+          setHasLoadedEmails(false);
+          setPage("Settings");
+          setEmailError("");
+        }
+      } catch (error) {
+        console.error(
+          "Gmail connection check failed:",
+          error
+        );
+
+        if (
+          mounted &&
+          isActiveUser(userId)
+        ) {
+          setGmailEmails([]);
+          setHasLoadedEmails(false);
+          setPage("Settings");
+
+          setEmailError(
+            error instanceof Error
+              ? error.message
+              : "Could not verify your Gmail connection."
+          );
+        }
+      }
     };
 
-    window.addEventListener("smartmail-login-success", handleLoginSuccess);
+    const handleLoginSuccess = (event: Event) => {
+      const customEvent =
+        event as CustomEvent<{
+          user?: AuthUser;
+        }>;
+
+      void activateUser(
+        customEvent.detail?.user ?? null
+      );
+    };
+
+    window.addEventListener(
+      "smartmail-login-success",
+      handleLoginSuccess
+    );
+
+    const params = new URLSearchParams(
+      window.location.search
+    );
+
+    const gmailCallback = params.get("gmail");
+
+    if (
+      gmailCallback === "connected" ||
+      gmailCallback === "error"
+    ) {
+      window.history.replaceState(
+        {},
+        document.title,
+        window.location.pathname
+      );
+
+      if (gmailCallback === "error") {
+        console.warn(
+          "Google Gmail authorization did not complete successfully."
+        );
+      }
+
+      void activateUser(null, true);
+    }
 
     return () => {
-      window.removeEventListener("smartmail-login-success", handleLoginSuccess);
+      mounted = false;
+
+      window.removeEventListener(
+        "smartmail-login-success",
+        handleLoginSuccess
+      );
     };
   }, []);
+
+  // -------------------------------------------------------
+  // NAVIGATION
+  // -------------------------------------------------------
 
   const goDashboard = () => {
     setPage("Dashboard");
@@ -740,7 +1376,7 @@ function App() {
     setShowAccountMenu(false);
 
     if (!hasLoadedEmails) {
-      loadClassifiedEmails();
+      void loadClassifiedEmails();
     }
   };
 
@@ -777,19 +1413,24 @@ function App() {
   const openSharedInboxEmail = async (
     email: SelectedEmail
   ): Promise<SelectedEmail> => {
-    const fullEmail = await fetchEmailDetails(email);
+    const fullEmail =
+      await fetchEmailDetails(email);
 
     const correctedEmail: SelectedEmail = {
       ...fullEmail,
       status: email.status,
-      phishingStatus: email.phishingStatus ?? "Unclassified",
+      phishingStatus:
+        email.phishingStatus ?? "Unclassified",
     };
 
     setSelectedRecentEmail(correctedEmail);
+
     return correctedEmail;
   };
 
-  const openDashboardView = (view: DashboardView) => {
+  const openDashboardView = (
+    view: DashboardView
+  ) => {
     setDashboardView(view);
     setPage("Dashboard");
     setSelectedRecentEmail(null);
@@ -801,13 +1442,17 @@ function App() {
       view === "Spam Emails" ||
       view === "Phishing Emails"
     ) {
-      loadClassifiedEmails();
+      void loadClassifiedEmails();
     }
   };
 
+  // -------------------------------------------------------
+  // GLOBAL EVENTS
+  // -------------------------------------------------------
+
   useEffect(() => {
     const handleOpenNotifications = () => {
-      loadNotifications();
+      void loadNotifications();
     };
 
     const handleOpenProfile = () => {
@@ -817,12 +1462,26 @@ function App() {
       setShowAccountMenu(false);
     };
 
-    window.addEventListener("open-notifications", handleOpenNotifications);
-    window.addEventListener("open-profile", handleOpenProfile);
+    window.addEventListener(
+      "open-notifications",
+      handleOpenNotifications
+    );
+
+    window.addEventListener(
+      "open-profile",
+      handleOpenProfile
+    );
 
     return () => {
-      window.removeEventListener("open-notifications", handleOpenNotifications);
-      window.removeEventListener("open-profile", handleOpenProfile);
+      window.removeEventListener(
+        "open-notifications",
+        handleOpenNotifications
+      );
+
+      window.removeEventListener(
+        "open-profile",
+        handleOpenProfile
+      );
     };
   }, []);
 
@@ -830,24 +1489,36 @@ function App() {
     event: KeyboardEvent<HTMLDivElement>,
     action: () => void
   ) => {
-    if (event.key === "Enter" || event.key === " ") {
+    if (
+      event.key === "Enter" ||
+      event.key === " "
+    ) {
       event.preventDefault();
       action();
     }
   };
 
+  // -------------------------------------------------------
+  // DASHBOARD COUNTS
+  // -------------------------------------------------------
+
   const getFilteredEmails = () => {
     if (dashboardView === "Safe Emails") {
-      return classifiedEmails.filter((email) => email.status === "Safe");
+      return classifiedEmails.filter(
+        (email) => email.status === "Safe"
+      );
     }
 
     if (dashboardView === "Spam Emails") {
-      return classifiedEmails.filter((email) => email.status === "Spam");
+      return classifiedEmails.filter(
+        (email) => email.status === "Spam"
+      );
     }
 
     if (dashboardView === "Phishing Emails") {
       return classifiedEmails.filter(
-        (email) => email.phishingStatus === "Phishing"
+        (email) =>
+          email.phishingStatus === "Phishing"
       );
     }
 
@@ -867,8 +1538,30 @@ function App() {
   ).length;
 
   const phishingCount = classifiedEmails.filter(
-    (email) => email.phishingStatus === "Phishing"
+    (email) =>
+      email.phishingStatus === "Phishing"
   ).length;
+
+  const displayName =
+    currentUser?.name ||
+    currentUser?.email?.split("@")[0] ||
+    "PhishSense User";
+
+  const displayEmail =
+    currentUser?.email || "";
+
+  const avatarText = displayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) =>
+      part.charAt(0).toUpperCase()
+    )
+    .join("");
+
+  // -------------------------------------------------------
+  // SIDEBAR
+  // -------------------------------------------------------
 
   const renderSidebar = (activePage: string) => (
     <aside className="sidebar">
@@ -876,6 +1569,7 @@ function App() {
         <div className="brand-icon">
           <ShieldCheck size={22} />
         </div>
+
         <div className="brand-text">
           <h2>PhishSense</h2>
           <span>SECURITY</span>
@@ -884,66 +1578,106 @@ function App() {
 
       <nav className="sidebar-nav">
         <div
-          className={"nav-item " + (activePage === "Dashboard" ? "active" : "")}
+          className={
+            "nav-item " +
+            (activePage === "Dashboard" ? "active" : "")
+          }
           onClick={goDashboard}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) => handleNavKeyDown(event, goDashboard)}
+          onKeyDown={(event) =>
+            handleNavKeyDown(event, goDashboard)
+          }
         >
           <LayoutDashboard size={18} />
           <span>Dashboard</span>
         </div>
 
         <div
-          className={"nav-item " + (activePage === "Inbox" ? "active" : "")}
+          className={
+            "nav-item " +
+            (activePage === "Inbox" ? "active" : "")
+          }
           onClick={openInbox}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) => handleNavKeyDown(event, openInbox)}
+          onKeyDown={(event) =>
+            handleNavKeyDown(event, openInbox)
+          }
         >
           <InboxIcon size={18} />
           <span>Inbox</span>
         </div>
 
         <div
-          className={"nav-item " + (activePage === "EmailDetection" ? "active" : "")}
+          className={
+            "nav-item " +
+            (activePage === "EmailDetection"
+              ? "active"
+              : "")
+          }
           onClick={openEmailDetection}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) => handleNavKeyDown(event, openEmailDetection)}
+          onKeyDown={(event) =>
+            handleNavKeyDown(
+              event,
+              openEmailDetection
+            )
+          }
         >
           <ShieldCheck size={18} />
           <span>Email Detection</span>
         </div>
 
         <div
-          className={"nav-item " + (activePage === "Categories" ? "active" : "")}
+          className={
+            "nav-item " +
+            (activePage === "Categories" ? "active" : "")
+          }
           onClick={openCategories}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) => handleNavKeyDown(event, openCategories)}
+          onKeyDown={(event) =>
+            handleNavKeyDown(event, openCategories)
+          }
         >
           <FolderOpen size={18} />
           <span>Categories</span>
         </div>
 
         <div
-          className={"nav-item " + (activePage === "SpamPhishing" ? "active" : "")}
+          className={
+            "nav-item " +
+            (activePage === "SpamPhishing"
+              ? "active"
+              : "")
+          }
           onClick={openSpamPhishing}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) => handleNavKeyDown(event, openSpamPhishing)}
+          onKeyDown={(event) =>
+            handleNavKeyDown(
+              event,
+              openSpamPhishing
+            )
+          }
         >
           <ShieldAlert size={18} />
           <span>Spam / Phishing</span>
         </div>
 
         <div
-          className={"nav-item " + (activePage === "Settings" ? "active" : "")}
+          className={
+            "nav-item " +
+            (activePage === "Settings" ? "active" : "")
+          }
           onClick={openSettings}
           role="button"
           tabIndex={0}
-          onKeyDown={(event) => handleNavKeyDown(event, openSettings)}
+          onKeyDown={(event) =>
+            handleNavKeyDown(event, openSettings)
+          }
         >
           <Settings size={18} />
           <span>PhishSense Settings</span>
@@ -955,14 +1689,22 @@ function App() {
           <ShieldCheck size={15} />
           <span>AI THREAT ENGINE</span>
         </div>
+
         <div className="engine-status">
           <span className="online-dot"></span>
           <span>Monitoring emails</span>
         </div>
-        <div className="online-status">● ENGINE ONLINE</div>
+
+        <div className="online-status">
+          ● ENGINE ONLINE
+        </div>
       </div>
     </aside>
   );
+
+  // -------------------------------------------------------
+  // TOP BAR
+  // -------------------------------------------------------
 
   const renderTopBar = (title: string) => (
     <header className="top-bar">
@@ -974,7 +1716,10 @@ function App() {
         <button
           type="button"
           onClick={handleGlobalRefresh}
-          disabled={isLoadingEmails || isLoadingNotifications}
+          disabled={
+            isLoadingEmails ||
+            isLoadingNotifications
+          }
           title="Refresh emails"
           aria-label="Refresh emails"
           style={{
@@ -991,16 +1736,24 @@ function App() {
             backgroundColor: "#7c3aed",
             color: "#ffffff",
             cursor:
-              isLoadingEmails || isLoadingNotifications
+              isLoadingEmails ||
+              isLoadingNotifications
                 ? "not-allowed"
                 : "pointer",
             opacity:
-              isLoadingEmails || isLoadingNotifications ? 0.6 : 1,
-            boxShadow: "0 3px 10px rgba(124, 58, 237, 0.3)",
+              isLoadingEmails ||
+              isLoadingNotifications
+                ? 0.6
+                : 1,
+            boxShadow:
+              "0 3px 10px rgba(124, 58, 237, 0.3)",
             transition: "all 0.2s ease",
           }}
         >
-          <RefreshCw size={19} strokeWidth={2.5} />
+          <RefreshCw
+            size={19}
+            strokeWidth={2.5}
+          />
         </button>
 
         <button
@@ -1010,9 +1763,12 @@ function App() {
           type="button"
         >
           <Bell size={18} />
+
           {unreadCount > 0 && (
             <span className="notification-count">
-              {unreadCount > 99 ? "99+" : unreadCount}
+              {unreadCount > 99
+                ? "99+"
+                : unreadCount}
             </span>
           )}
         </button>
@@ -1020,14 +1776,23 @@ function App() {
         <div style={{ position: "relative" }}>
           <button
             className="profile"
-            onClick={() => setShowAccountMenu((previous) => !previous)}
+            onClick={() =>
+              setShowAccountMenu(
+                (previous) => !previous
+              )
+            }
             title="Open account menu"
             type="button"
           >
-            <div className="profile-avatar">MA</div>
+            <div className="profile-avatar">
+              {avatarText || "U"}
+            </div>
+
             <div className="profile-info">
-              <strong>Maryam Arif</strong>
-              <span>Admin</span>
+              <strong>{displayName}</strong>
+              <span>
+                {displayEmail || "Signed in"}
+              </span>
             </div>
           </button>
 
@@ -1037,38 +1802,46 @@ function App() {
                 position: "absolute",
                 top: "calc(100% + 8px)",
                 right: 0,
-                width: "230px",
-                background: "var(--card-bg, #ffffff)",
-                color: "var(--text-primary, #111827)",
-                border: "1px solid var(--border-color, #e5e7eb)",
+                width: "250px",
+                background:
+                  "var(--card-bg, #ffffff)",
+                color:
+                  "var(--text-primary, #111827)",
+                border:
+                  "1px solid var(--border-color, #e5e7eb)",
                 borderRadius: "12px",
-                boxShadow: "0 10px 25px rgba(0,0,0,0.12)",
+                boxShadow:
+                  "0 10px 25px rgba(0,0,0,0.12)",
                 padding: "8px",
                 zIndex: 1000,
               }}
             >
               <div style={{ padding: "10px 12px" }}>
-                <strong style={{ display: "block", fontSize: "14px" }}>
-                  Maryam Arif
+                <strong
+                  style={{
+                    display: "block",
+                    fontSize: "14px",
+                  }}
+                >
+                  {displayName}
                 </strong>
+
                 <span
                   style={{
                     fontSize: "12px",
-                    color: "var(--text-secondary, #6b7280)",
+                    color:
+                      "var(--text-secondary, #6b7280)",
                   }}
                 >
-                  Admin
+                  {displayEmail}
                 </span>
               </div>
 
               <button
                 type="button"
-                onClick={() => {
-                  setShowAccountMenu(false);
-                  setSelectedRecentEmail(null);
-                  setDashboardView("Dashboard");
-                  setPage("Login");
-                }}
+                onClick={() =>
+                  void handleSignOut()
+                }
                 style={{
                   width: "100%",
                   border: "none",
@@ -1081,7 +1854,7 @@ function App() {
                   fontSize: "14px",
                 }}
               >
-                + Add another account
+                Sign out / Switch account
               </button>
             </div>
           )}
@@ -1090,21 +1863,43 @@ function App() {
     </header>
   );
 
+  // -------------------------------------------------------
+  // LOGIN
+  // -------------------------------------------------------
+
   if (page === "Login") {
     return <LoginApp />;
   }
+
+  if (
+    !currentUser ||
+    !activeUserIdRef.current
+  ) {
+    return <LoginApp />;
+  }
+
+  // -------------------------------------------------------
+  // NOTIFICATIONS PAGE
+  // -------------------------------------------------------
 
   if (page === "Notifications") {
     return (
       <div className="app">
         {renderSidebar("Dashboard")}
+
         <main className="main-content">
           {renderTopBar("Notifications")}
 
-          <section className="dashboard-detail-page" style={{ padding: "28px" }}>
+          <section
+            className="dashboard-detail-page"
+            style={{ padding: "28px" }}
+          >
             <div
               className="dashboard-detail-card"
-              style={{ width: "100%", maxWidth: "none" }}
+              style={{
+                width: "100%",
+                maxWidth: "none",
+              }}
             >
               <button
                 type="button"
@@ -1124,11 +1919,15 @@ function App() {
                   backgroundColor: "#7c3aed",
                   color: "#ffffff",
                   cursor: "pointer",
-                  boxShadow: "0 3px 12px rgba(124, 58, 237, 0.4)",
+                  boxShadow:
+                    "0 3px 12px rgba(124, 58, 237, 0.4)",
                   transition: "all 0.2s ease",
                 }}
               >
-                <ArrowLeft size={21} strokeWidth={2.7} />
+                <ArrowLeft
+                  size={21}
+                  strokeWidth={2.7}
+                />
               </button>
 
               <div
@@ -1142,7 +1941,10 @@ function App() {
                 }}
               >
                 <div>
-                  <h1 style={{ marginBottom: "6px" }}>Recent Emails</h1>
+                  <h1 style={{ marginBottom: "6px" }}>
+                    Recent Emails
+                  </h1>
+
                   <p style={{ margin: 0 }}>
                     Messages from your connected Gmail inbox
                   </p>
@@ -1150,14 +1952,24 @@ function App() {
               </div>
 
               {isLoadingNotifications && (
-                <div style={{ padding: "35px", textAlign: "center" }}>
+                <div
+                  style={{
+                    padding: "35px",
+                    textAlign: "center",
+                  }}
+                >
                   <Loader2 size={25} />
-                  <p>Loading and checking your Gmail emails...</p>
+
+                  <p>
+                    Loading and checking your Gmail emails...
+                  </p>
                 </div>
               )}
 
               {notificationError && (
-                <p style={{ color: "#dc2626" }}>{notificationError}</p>
+                <p style={{ color: "#dc2626" }}>
+                  {notificationError}
+                </p>
               )}
 
               {!isLoadingNotifications &&
@@ -1166,7 +1978,9 @@ function App() {
                   <button
                     key={email.id}
                     className="email-item"
-                    onClick={() => openRecentEmail(email)}
+                    onClick={() =>
+                      openRecentEmail(email)
+                    }
                     type="button"
                     style={{
                       width: "100%",
@@ -1177,11 +1991,13 @@ function App() {
                     <div className="email-avatar">
                       <Mail size={17} />
                     </div>
+
                     <div className="email-content">
                       <strong>{email.sender}</strong>
                       <span>{email.subject}</span>
                       <small>{email.preview}</small>
                     </div>
+
                     <div
                       className={
                         "email-status " +
@@ -1192,11 +2008,19 @@ function App() {
                             : "")
                       }
                     >
-                      {email.status === "Safe" && <ShieldCheck size={12} />}
-                      {email.status === "Spam" && <Ban size={12} />}
+                      {email.status === "Safe" && (
+                        <ShieldCheck size={12} />
+                      )}
+
+                      {email.status === "Spam" && (
+                        <Ban size={12} />
+                      )}
+
                       {email.status}
                     </div>
-                    {email.phishingStatus === "Phishing" && (
+
+                    {email.phishingStatus ===
+                      "Phishing" && (
                       <span
                         style={{
                           color: "#dc2626",
@@ -1216,20 +2040,36 @@ function App() {
                         Phishing warning
                       </span>
                     )}
+
                     {email.phishingStatus === "Review" && (
-                      <span style={{ color: "#b45309", fontSize: "12px", fontWeight: 700, marginLeft: "8px" }}>
+                      <span
+                        style={{
+                          color: "#b45309",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          marginLeft: "8px",
+                        }}
+                      >
                         Review recommended
                       </span>
                     )}
-                    <div className="email-time">{email.time}</div>
-                    {email.unread && <span className="online-dot"></span>}
+
+                    <div className="email-time">
+                      {email.time}
+                    </div>
+
+                    {email.unread && (
+                      <span className="online-dot"></span>
+                    )}
                   </button>
                 ))}
 
               {!isLoadingNotifications &&
                 !notificationError &&
                 classifiedEmails.length === 0 && (
-                  <p>No emails were found in your Gmail inbox.</p>
+                  <p>
+                    No emails were found in your Gmail inbox.
+                  </p>
                 )}
             </div>
           </section>
@@ -1238,10 +2078,18 @@ function App() {
     );
   }
 
-  if (page === "RecentEmail" && selectedRecentEmail) {
+  // -------------------------------------------------------
+  // RECENT EMAIL DETAILS
+  // -------------------------------------------------------
+
+  if (
+    page === "RecentEmail" &&
+    selectedRecentEmail
+  ) {
     return (
       <div className="app">
         {renderSidebar("Dashboard")}
+
         <main className="main-content">
           {renderTopBar("Email Details")}
 
@@ -1250,7 +2098,9 @@ function App() {
               <button
                 className="back-dashboard-btn"
                 onClick={() => {
-                  if (dashboardView === "Notifications") {
+                  if (
+                    dashboardView === "Notifications"
+                  ) {
                     setPage("Notifications");
                   } else {
                     goDashboard();
@@ -1260,7 +2110,9 @@ function App() {
               >
                 <ChevronRight
                   size={16}
-                  style={{ transform: "rotate(180deg)" }}
+                  style={{
+                    transform: "rotate(180deg)",
+                  }}
                 />
                 Back
               </button>
@@ -1269,30 +2121,44 @@ function App() {
                 <div className="detail-avatar">
                   {selectedRecentEmail.sender.charAt(0)}
                 </div>
+
                 <div className="detail-sender">
-                  <h2>{selectedRecentEmail.sender}</h2>
-                  <span>{selectedRecentEmail.address}</span>
+                  <h2>
+                    {selectedRecentEmail.sender}
+                  </h2>
+
+                  <span>
+                    {selectedRecentEmail.address}
+                  </span>
                 </div>
+
                 <span
                   className={
                     "inbox-status " +
                     selectedRecentEmail.status.toLowerCase()
                   }
                 >
-                  {selectedRecentEmail.status === "Safe" && (
+                  {selectedRecentEmail.status ===
+                    "Safe" && (
                     <ShieldCheck size={13} />
                   )}
-                  {selectedRecentEmail.status === "Spam" && (
+
+                  {selectedRecentEmail.status ===
+                    "Spam" && (
                     <Ban size={13} />
                   )}
+
                   {selectedRecentEmail.status}
                 </span>
               </div>
 
               <div className="email-detail-content">
-                <h2>{selectedRecentEmail.subject}</h2>
+                <h2>
+                  {selectedRecentEmail.subject}
+                </h2>
 
-                {selectedRecentEmail.phishingStatus === "Phishing" && (
+                {selectedRecentEmail.phishingStatus ===
+                  "Phishing" && (
                   <div
                     role="alert"
                     style={{
@@ -1310,11 +2176,13 @@ function App() {
                     }}
                   >
                     <AlertTriangle size={19} />
+
                     POC3 Security Warning: Potential phishing email detected.
                   </div>
                 )}
 
-                {selectedRecentEmail.phishingStatus === "Review" && (
+                {selectedRecentEmail.phishingStatus ===
+                  "Review" && (
                   <div
                     role="status"
                     style={{
@@ -1332,10 +2200,13 @@ function App() {
                     }}
                   >
                     <AlertTriangle size={19} />
+
                     POC3: Manual review recommended. Verify the sender and email details.
                   </div>
                 )}
-                {selectedRecentEmail.phishingStatus === "Legitimate" && (
+
+                {selectedRecentEmail.phishingStatus ===
+                  "Legitimate" && (
                   <div
                     style={{
                       display: "flex",
@@ -1348,14 +2219,20 @@ function App() {
                     }}
                   >
                     <ShieldCheck size={16} />
+
                     POC3: No phishing warning detected.
                   </div>
                 )}
 
-                <p className="detail-time">{selectedRecentEmail.time}</p>
+                <p className="detail-time">
+                  {selectedRecentEmail.time}
+                </p>
+
                 <div className="detail-divider"></div>
+
                 <p className="detail-body">
-                  {selectedRecentEmail.body ?? selectedRecentEmail.preview}
+                  {selectedRecentEmail.body ??
+                    selectedRecentEmail.preview}
                 </p>
               </div>
             </div>
@@ -1365,53 +2242,21 @@ function App() {
     );
   }
 
+  // -------------------------------------------------------
+  // EMAIL DETECTION
+  // -------------------------------------------------------
+
   if (page === "EmailDetection") {
     return (
       <div className="app">
         {renderSidebar("EmailDetection")}
+
         <main className="main-content">
           {renderTopBar("Email Detection")}
-          <EmailDetection onOpenLogin={() => setPage("Login")} />
-        </main>
-      </div>
-    );
-  }
 
-  if (page === "Categories") {
-    return (
-      <div className="app">
-        {renderSidebar("Categories")}
-        <main className="main-content">
-          {renderTopBar("Categories")}
-          <Categories />
-        </main>
-      </div>
-    );
-  }
-
-  if (page === "SpamPhishing") {
-    return (
-      <div className="app">
-        {renderSidebar("SpamPhishing")}
-        <main className="main-content">
-          {renderTopBar("Spam / Phishing")}
-          <SpamPhishing />
-        </main>
-      </div>
-    );
-  }
-
-  if (page === "Settings") {
-    return (
-      <div className="app">
-        {renderSidebar("Settings")}
-        <main className="main-content">
-          {renderTopBar("PhishSense Settings")}
-          <SettingsPage
-            onSignOut={() => setPage("Login")}
-            isDarkMode={isDarkMode}
-            onToggleDarkMode={() =>
-              setIsDarkMode((previous) => !previous)
+          <EmailDetection
+            onOpenLogin={() =>
+              void handleSignOut()
             }
           />
         </main>
@@ -1419,23 +2264,109 @@ function App() {
     );
   }
 
+  // -------------------------------------------------------
+  // CATEGORIES
+  // -------------------------------------------------------
+
+  if (page === "Categories") {
+    const categoryUserId =
+      currentUser?.user_id ??
+      currentUser?.id ??
+      null;
+
+    return (
+      <div className="app">
+        {renderSidebar("Categories")}
+
+        <main className="main-content">
+          {renderTopBar("Categories")}
+
+          <Categories
+            key={String(
+              categoryUserId ?? "no-user"
+            )}
+            userId={categoryUserId}
+          />
+        </main>
+      </div>
+    );
+  }
+
+  // -------------------------------------------------------
+  // SPAM / PHISHING
+  // -------------------------------------------------------
+
+  if (page === "SpamPhishing") {
+    return (
+      <div className="app">
+        {renderSidebar("SpamPhishing")}
+
+        <main className="main-content">
+          {renderTopBar("Spam / Phishing")}
+
+          <SpamPhishing />
+        </main>
+      </div>
+    );
+  }
+
+  // -------------------------------------------------------
+  // SETTINGS
+  // -------------------------------------------------------
+
+  if (page === "Settings") {
+    return (
+      <div className="app">
+        {renderSidebar("Settings")}
+
+        <main className="main-content">
+          {renderTopBar("PhishSense Settings")}
+
+          <SettingsPage
+            onSignOut={() =>
+              void handleSignOut()
+            }
+            isDarkMode={isDarkMode}
+            onToggleDarkMode={() =>
+              setIsDarkMode(
+                (previous) => !previous
+              )
+            }
+          />
+        </main>
+      </div>
+    );
+  }
+
+  // -------------------------------------------------------
+  // INBOX
+  // -------------------------------------------------------
+
   if (page === "Inbox") {
     return (
       <div className="app">
         {renderSidebar("Inbox")}
+
         <main className="main-content">
           {renderTopBar("Inbox")}
+
           <Inbox
             emails={classifiedEmails}
             loading={isLoadingEmails}
             error={emailError}
-            onRefresh={loadClassifiedEmails}
+            onRefresh={() =>
+              loadClassifiedEmails(true)
+            }
             onOpenEmail={openSharedInboxEmail}
           />
         </main>
       </div>
     );
   }
+
+  // -------------------------------------------------------
+  // DASHBOARD
+  // -------------------------------------------------------
 
   const filteredEmails = getFilteredEmails();
 
@@ -1445,7 +2376,9 @@ function App() {
 
       <main className="main-content">
         {renderTopBar(
-          dashboardView === "Dashboard" ? "Dashboard" : dashboardView
+          dashboardView === "Dashboard"
+            ? "Dashboard"
+            : dashboardView
         )}
 
         {dashboardView === "Dashboard" && (
@@ -1453,10 +2386,12 @@ function App() {
             <section className="welcome-section">
               <div>
                 <h1>Welcome back 👋</h1>
+
                 <p>
                   Here's what's happening with your email security today.
                 </p>
               </div>
+
               <button
                 className="check-email-btn"
                 onClick={openInbox}
@@ -1470,61 +2405,95 @@ function App() {
             <section className="stats-grid">
               <button
                 className="stat-card"
-                onClick={() => openDashboardView("Total Emails")}
+                onClick={() =>
+                  openDashboardView("Total Emails")
+                }
                 type="button"
               >
                 <div className="stat-card-top">
                   <div className="stat-icon total">
                     <Mail size={18} />
                   </div>
-                  <span className="stat-label">TOTAL EMAILS</span>
+
+                  <span className="stat-label">
+                    TOTAL EMAILS
+                  </span>
                 </div>
+
                 <h2>{gmailEmails.length}</h2>
-                <p className="stat-description">Emails in Gmail inbox</p>
+
+                <p className="stat-description">
+                  Emails in Gmail inbox
+                </p>
               </button>
 
               <button
                 className="stat-card"
-                onClick={() => openDashboardView("Safe Emails")}
+                onClick={() =>
+                  openDashboardView("Safe Emails")
+                }
                 type="button"
               >
                 <div className="stat-card-top">
                   <div className="stat-icon safe">
                     <ShieldCheck size={18} />
                   </div>
-                  <span className="stat-label">SAFE EMAILS</span>
+
+                  <span className="stat-label">
+                    SAFE EMAILS
+                  </span>
                 </div>
+
                 <h2>{safeCount}</h2>
-                <p className="stat-description">Safe messages detected</p>
+
+                <p className="stat-description">
+                  Safe messages detected
+                </p>
               </button>
 
               <button
                 className="stat-card"
-                onClick={() => openDashboardView("Spam Emails")}
+                onClick={() =>
+                  openDashboardView("Spam Emails")
+                }
                 type="button"
               >
                 <div className="stat-card-top">
                   <div className="stat-icon spam">
                     <Ban size={18} />
                   </div>
-                  <span className="stat-label">SPAM EMAILS</span>
+
+                  <span className="stat-label">
+                    SPAM EMAILS
+                  </span>
                 </div>
+
                 <h2>{spamCount}</h2>
-                <p className="stat-description">Spam messages detected</p>
+
+                <p className="stat-description">
+                  Spam messages detected
+                </p>
               </button>
 
               <button
                 className="stat-card"
-                onClick={() => openDashboardView("Phishing Emails")}
+                onClick={() =>
+                  openDashboardView("Phishing Emails")
+                }
                 type="button"
               >
                 <div className="stat-card-top">
                   <div className="stat-icon phishing">
                     <AlertTriangle size={18} />
                   </div>
-                  <span className="stat-label">PHISHING EMAILS</span>
+
+                  <span className="stat-label">
+                    PHISHING EMAILS
+                  </span>
                 </div>
+
                 <h2>{phishingCount}</h2>
+
                 <p className="stat-description">
                   Phishing messages detected
                 </p>
@@ -1535,8 +2504,12 @@ function App() {
               <div className="section-header">
                 <div>
                   <h2>Recent Emails</h2>
-                  <p>Latest messages from your Gmail inbox</p>
+
+                  <p>
+                    Latest messages from your Gmail inbox
+                  </p>
                 </div>
+
                 <button
                   className="view-all-btn"
                   onClick={loadNotifications}
@@ -1548,46 +2521,67 @@ function App() {
 
               <div className="email-list">
                 {gmailEmails.slice(0, 7).map((email) => {
-                  const classified = classifiedEmails.find(
-                    (item) => item.id === email.id
-                  );
+                  const classified =
+                    classifiedEmails.find(
+                      (item) =>
+                        item.id === email.id
+                    );
 
                   return (
                     <button
                       className="email-item"
                       key={email.id}
-                      onClick={() => openRecentEmail(classified ?? email)}
+                      onClick={() =>
+                        openRecentEmail(
+                          classified ?? email
+                        )
+                      }
                       type="button"
                     >
                       <div className="email-avatar">
                         <Mail size={17} />
                       </div>
+
                       <div className="email-content">
                         <strong>{email.sender}</strong>
                         <span>{email.subject}</span>
                       </div>
+
                       {classified && (
                         <span className="email-time">
                           {classified.status}
-                          {classified.phishingStatus === "Phishing"
+
+                          {classified.phishingStatus ===
+                          "Phishing"
                             ? " · Phishing warning"
                             : ""}
                         </span>
                       )}
-                      {email.phishingStatus === "Review" && (
-                        <span style={{ color: "#b45309", fontSize: "12px", fontWeight: 700, marginLeft: "8px" }}>
+
+                      {classified?.phishingStatus ===
+                        "Review" && (
+                        <span
+                          style={{
+                            color: "#b45309",
+                            fontSize: "12px",
+                            fontWeight: 700,
+                            marginLeft: "8px",
+                          }}
+                        >
                           Review recommended
                         </span>
                       )}
-                      <div className="email-time">{email.time}</div>
+
+                      <div className="email-time">
+                        {email.time}
+                      </div>
                     </button>
                   );
                 })}
 
                 {gmailEmails.length === 0 && (
                   <p>
-                    No Gmail messages loaded yet. Open Inbox or Notifications
-                    to load emails.
+                    No Gmail messages loaded yet. Open Inbox or Notifications to load emails.
                   </p>
                 )}
               </div>
@@ -1598,7 +2592,10 @@ function App() {
                 <div className="section-header">
                   <div>
                     <h2>Threat Overview</h2>
-                    <p>Based on POC2 spam/ham classifications</p>
+
+                    <p>
+                      Based on POC2 spam/ham classifications
+                    </p>
                   </div>
                 </div>
 
@@ -1617,26 +2614,54 @@ function App() {
                       dot: "spam-dot",
                     },
                   ].map((item) => {
-                    const count = classifiedEmails.filter(
-                      (email) => email.status === item.status
-                    ).length;
-                    const total = classifiedEmails.length;
+                    const count =
+                      classifiedEmails.filter(
+                        (email) =>
+                          email.status === item.status
+                      ).length;
+
+                    const total =
+                      classifiedEmails.length;
+
                     const percentage =
-                      total > 0 ? Math.round((count / total) * 100) : 0;
+                      total > 0
+                        ? Math.round(
+                            (count / total) * 100
+                          )
+                        : 0;
 
                     return (
-                      <div className="threat-row" key={item.status}>
+                      <div
+                        className="threat-row"
+                        key={item.status}
+                      >
                         <div className="threat-info">
                           <span className="threat-name">
-                            <span className={"threat-dot " + item.dot}></span>
+                            <span
+                              className={
+                                "threat-dot " +
+                                item.dot
+                              }
+                            ></span>
+
                             {item.name}
                           </span>
-                          <strong>{percentage}%</strong>
+
+                          <strong>
+                            {percentage}%
+                          </strong>
                         </div>
+
                         <div className="progress-track">
                           <div
-                            className={"progress-fill " + item.className}
-                            style={{ width: percentage + "%" }}
+                            className={
+                              "progress-fill " +
+                              item.className
+                            }
+                            style={{
+                              width:
+                                percentage + "%",
+                            }}
                           ></div>
                         </div>
                       </div>
@@ -1650,33 +2675,41 @@ function App() {
               <div className="ai-engine-icon">
                 <ShieldAlert size={25} />
               </div>
+
               <div className="ai-engine-content">
-                <span className="ai-small-title">POWERED BY AI</span>
+                <span className="ai-small-title">
+                  POWERED BY AI
+                </span>
+
                 <h2>PhishShield AI Engine</h2>
+
                 <p>
-                  Gmail messages are analyzed using the existing machine
-                  learning spam detection model and independent phishing
-                  detection model.
+                  Gmail messages are analyzed using the existing machine learning spam detection model and independent phishing detection model.
                 </p>
+
                 <div className="ai-features">
                   <span>
                     <Languages size={13} />
                     Language Detection
                   </span>
+
                   <span>
                     <Activity size={13} />
                     NLP Analysis
                   </span>
+
                   <span>
                     <ShieldCheck size={13} />
                     ML Classification
                   </span>
+
                   <span>
                     <AlertTriangle size={13} />
                     Risk Scoring
                   </span>
                 </div>
               </div>
+
               <div className="ai-active">
                 <span className="online-dot"></span>
                 <strong>ACTIVE</strong>
@@ -1690,7 +2723,10 @@ function App() {
           <section className="dashboard-detail-page">
             <div
               className="dashboard-detail-card"
-              style={{ width: "100%", maxWidth: "none" }}
+              style={{
+                width: "100%",
+                maxWidth: "none",
+              }}
             >
               <button
                 className="back-dashboard-btn"
@@ -1699,7 +2735,9 @@ function App() {
               >
                 <ChevronRight
                   size={16}
-                  style={{ transform: "rotate(180deg)" }}
+                  style={{
+                    transform: "rotate(180deg)",
+                  }}
                 />
                 Back to Dashboard
               </button>
@@ -1717,7 +2755,9 @@ function App() {
               </div>
 
               {dashboardView === "Total Emails" && (
-                <p>{gmailEmails.length} emails received from Gmail.</p>
+                <p>
+                  {gmailEmails.length} emails received from Gmail.
+                </p>
               )}
 
               {isLoadingEmails && (
@@ -1728,7 +2768,9 @@ function App() {
               )}
 
               {emailError && (
-                <p style={{ color: "#dc2626" }}>{emailError}</p>
+                <p style={{ color: "#dc2626" }}>
+                  {emailError}
+                </p>
               )}
 
               {!isLoadingEmails &&
@@ -1744,7 +2786,9 @@ function App() {
                 !emailError &&
                 hasLoadedEmails &&
                 filteredEmails.length === 0 && (
-                  <p>No emails were classified into this category.</p>
+                  <p>
+                    No emails were classified into this category.
+                  </p>
                 )}
 
               <div className="email-list">
@@ -1752,17 +2796,21 @@ function App() {
                   <button
                     className="email-item"
                     key={email.id}
-                    onClick={() => openRecentEmail(email)}
+                    onClick={() =>
+                      openRecentEmail(email)
+                    }
                     type="button"
                   >
                     <div className="email-avatar">
                       <Mail size={17} />
                     </div>
+
                     <div className="email-content">
                       <strong>{email.sender}</strong>
                       <span>{email.subject}</span>
                       <small>{email.preview}</small>
                     </div>
+
                     <div
                       className={
                         "email-status " +
@@ -1773,11 +2821,19 @@ function App() {
                             : "")
                       }
                     >
-                      {email.status === "Safe" && <ShieldCheck size={12} />}
-                      {email.status === "Spam" && <Ban size={12} />}
+                      {email.status === "Safe" && (
+                        <ShieldCheck size={12} />
+                      )}
+
+                      {email.status === "Spam" && (
+                        <Ban size={12} />
+                      )}
+
                       {email.status}
                     </div>
-                    {email.phishingStatus === "Phishing" && (
+
+                    {email.phishingStatus ===
+                      "Phishing" && (
                       <span
                         style={{
                           color: "#dc2626",
@@ -1796,12 +2852,23 @@ function App() {
                         Phishing warning
                       </span>
                     )}
+
                     {email.phishingStatus === "Review" && (
-                      <span style={{ color: "#b45309", fontSize: "12px", fontWeight: 700, marginLeft: "8px" }}>
+                      <span
+                        style={{
+                          color: "#b45309",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          marginLeft: "8px",
+                        }}
+                      >
                         Review recommended
                       </span>
                     )}
-                    <div className="email-time">{email.time}</div>
+
+                    <div className="email-time">
+                      {email.time}
+                    </div>
                   </button>
                 ))}
               </div>

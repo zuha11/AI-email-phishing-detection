@@ -8,3 +8,17 @@ numpy==2.5.2
 pandas==3.0.5
 joblib==1.6.0
 Werkzeug==3.1.9
+
+# Gmail OAuth and API
+google-auth
+google-auth-oauthlib
+google-api-python-client
+
+# Encryption
+cryptography
+
+# PostgreSQL
+psycopg[binary]
+
+# Production server
+gunicorn

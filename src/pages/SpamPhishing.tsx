@@ -1,4 +1,5 @@
-﻿import {
+﻿import { API_BASE } from "../api";
+import {
   useCallback,
   useEffect,
   useMemo,
@@ -87,7 +88,7 @@ type POC6Response = {
 export const SMARTMAIL_THREAT_QUEUE_KEY = "smartmail_threat_queue";
 
 // HTTPS matches the Flask server address.
-const API_BASE = "https://127.0.0.1:5000";
+
 
 const demoThreats: Threat[] = [
   {
@@ -115,7 +116,7 @@ const demoThreats: Threat[] = [
   {
     id: 5,
     sender: "ICICI Bank Security",
-    subject: "Unusual Login Activity â€” Verify Your Account",
+    subject: "Unusual Login Activity Ã¢â‚¬â€ Verify Your Account",
     type: "PHISHING",
     email: "security@icici-account-alert.example",
     category: "Banking / Finance",
@@ -165,7 +166,7 @@ function mapPOC6Results(results: POC6Result[]): Threat[] {
       subject: result.subject || "Email flooding alert",
       type: "FLOODING",
       email: result.sender || "Sender unavailable",
-      category: "POC6 â€” Email Flooding Detection",
+      category: "POC6 Ã¢â‚¬â€ Email Flooding Detection",
       reason: [
         result.classification || "Email flooding pattern detected.",
         getReasons(result.reasons),
@@ -283,7 +284,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     setScanMessage("Loading Gmail records...");
 
     try {
-      const inboxResponse = await fetch(`${API_BASE}/api/poc1/emails`);
+      const inboxResponse = await fetch(`${API_BASE}/api/poc1/emails`, { credentials: "include" });
 
       if (!inboxResponse.ok) {
         throw new Error(
@@ -813,7 +814,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Activity size={17} />
-            <strong>POC6 â€” Email Flooding Detection</strong>
+            <strong>POC6 Ã¢â‚¬â€ Email Flooding Detection</strong>
           </div>
           <p style={{ margin: "6px 0 0" }}>{scanError || scanMessage}</p>
           <p style={{ margin: "4px 0 0" }}>
@@ -965,7 +966,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
           }}
         >
           <h2 style={{ fontSize: 17, margin: "0 0 6px" }}>
-            Email Flooding â€” Risk Level Chart
+            Email Flooding Ã¢â‚¬â€ Risk Level Chart
           </h2>
 
           <p
@@ -1367,7 +1368,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                     >
                       {threat.category}
                       {threat.timestamp
-                        ? ` â€¢ ${new Date(threat.timestamp).toLocaleString()}`
+                        ? ` Ã¢â‚¬Â¢ ${new Date(threat.timestamp).toLocaleString()}`
                         : ""}
                     </span>
                   </div>
@@ -1621,4 +1622,3 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     </div>
   );
 }
-

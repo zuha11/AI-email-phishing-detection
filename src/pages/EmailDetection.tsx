@@ -1,3 +1,4 @@
+import { API_BASE } from "../api";
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -30,8 +31,8 @@ type ScanResult = {
 };
 
 // UPDATED: Flask backend is running on HTTPS.
-const EMAILS_URL = "https://127.0.0.1:5000/api/poc1/emails";
-const SCAN_URL = "https://127.0.0.1:5000/api/poc3/detect";
+const EMAILS_URL = `${API_BASE}/api/poc1/emails`;
+const SCAN_URL = `${API_BASE}/api/poc3/detect`;
 
 const SAMPLE_EMAIL: EmailItem = {
   id: "sample-email",

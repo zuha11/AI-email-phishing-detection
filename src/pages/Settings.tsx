@@ -1,4 +1,5 @@
-﻿
+import { API_BASE as API_BASE_URL } from "../api";
+
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   UserRound, Bell, ShieldCheck, Eye, EyeOff,
@@ -43,7 +44,7 @@ type SettingsPreferences = {
   overloadWarning: boolean;
 };
 
-const API_BASE_URL = `https://${window.location.hostname}:5000`;
+
 const SETTINGS_PREFERENCES_KEY = "smartmail_settings_preferences";
 
 const DEFAULT_PREFERENCES: SettingsPreferences = {
@@ -288,6 +289,12 @@ function Settings({
   const [twoFactorLoading, setTwoFactorLoading] = useState(true);
   const [twoFactorBusy, setTwoFactorBusy] = useState(false);
 
+  // Gmail OAuth connection
+  const [gmailConnected, setGmailConnected] = useState(false);
+  const [gmailAddress, setGmailAddress] = useState("");
+  const [gmailLoading, setGmailLoading] = useState(true);
+  const [gmailBusy, setGmailBusy] = useState(false);
+
   // Password modal
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [currentPassword, setCurrentPassword] = useState("");
@@ -371,6 +378,91 @@ function Settings({
   }, []);
 
   // -------------------------------------------------------
+// -------------------------------------------------------
+  // GMAIL OAUTH CONNECTION
+  // -------------------------------------------------------
+
+  const loadGmailStatus = async () => {
+    try {
+      const data = await authRequest("/api/gmail/status");
+      const connected = data.connected === true;
+
+      setGmailConnected(connected);
+      setGmailAddress(
+        data.email || data.gmail_address || data.gmail?.email || ""
+      );
+    } catch (error) {
+      setGmailConnected(false);
+      setGmailAddress("");
+      console.error("Could not load Gmail connection status:", error);
+    } finally {
+      setGmailLoading(false);
+    }
+  };
+
+  const handleConnectGmail = () => {
+    setGmailBusy(true);
+    window.location.assign(
+      `${API_BASE_URL}/api/gmail/oauth/start`
+    );
+  };
+
+  const handleDisconnectGmail = async () => {
+    if (gmailBusy) return;
+
+    const confirmed = window.confirm(
+      "Are you sure you want to disconnect this Gmail account?"
+    );
+
+    if (!confirmed) return;
+
+    setGmailBusy(true);
+
+    try {
+      const data = await authRequest("/api/gmail/disconnect", "POST");
+
+      if (data.success !== true) {
+        throw new Error(data.message || "Gmail could not be disconnected.");
+      }
+
+      setGmailConnected(false);
+      setGmailAddress("");
+      showNotice("Gmail account disconnected successfully.", "success");
+    } catch (error) {
+      showNotice(
+        error instanceof Error ? error.message : "Could not disconnect Gmail.",
+        "error"
+      );
+    } finally {
+      setGmailBusy(false);
+    }
+  };
+
+  // -------------------------------------------------------
+// LOAD GMAIL CONNECTION STATUS
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const callbackStatus = params.get("gmail");
+
+    if (callbackStatus === "connected") {
+      showNotice("Google authorization completed. Checking Gmail connection...", "success");
+    } else if (callbackStatus === "error") {
+      showNotice("Google Gmail authorization failed. Please try connecting again.", "error");
+    }
+
+    if (callbackStatus) {
+      params.delete("gmail");
+      const cleanUrl =
+        window.location.pathname +
+        (params.toString() ? "?" + params.toString() : "") +
+        window.location.hash;
+
+      window.history.replaceState({}, document.title, cleanUrl);
+    }
+
+    void loadGmailStatus();
+  }, []);
+
   // SAVE PROFILE
   // -------------------------------------------------------
 
@@ -1188,6 +1280,66 @@ function Settings({
         </form>
       </section>
 
+{/* GMAIL ACCOUNT CONNECTION */}
+      <section className="settings-card">
+        <div className="settings-card-heading">
+          <div className="settings-card-heading-icon">
+            <Mail size={20} />
+          </div>
+          <div>
+            <h2>Gmail Account Connection</h2>
+            <p>Connect your own Gmail account to fetch and manage your emails in PhishSense.</p>
+          </div>
+        </div>
+
+        <div className="settings-session">
+          <div className="settings-session-icon">
+            <Mail size={20} />
+          </div>
+
+          <div className="settings-session-copy">
+            <strong>
+              {gmailLoading
+                ? "Checking Gmail connection..."
+                : gmailConnected
+                  ? "Gmail account connected"
+                  : "No Gmail account connected"}
+            </strong>
+            <p>
+              {gmailLoading
+                ? "Please wait while your connection status is checked."
+                : gmailConnected
+                  ? gmailAddress || "Your Gmail account is connected."
+                  : "Connect Gmail to load your inbox using your own account."}
+            </p>
+          </div>
+
+          {gmailLoading ? (
+            <Loader2 size={19} />
+          ) : gmailConnected ? (
+            <button
+              className="settings-danger-btn"
+              type="button"
+              onClick={handleDisconnectGmail}
+              disabled={gmailBusy}
+            >
+              {gmailBusy ? <Loader2 size={16} /> : <X size={16} />}
+              {gmailBusy ? "Disconnecting..." : "Disconnect Gmail"}
+            </button>
+          ) : (
+            <button
+              className="settings-primary-btn"
+              type="button"
+              onClick={handleConnectGmail}
+              disabled={gmailBusy}
+            >
+              {gmailBusy ? <Loader2 size={16} /> : <Mail size={16} />}
+              {gmailBusy ? "Connecting..." : "Connect Gmail"}
+            </button>
+          )}
+        </div>
+      </section>
+
       {/* APPEARANCE SETTINGS */}
       <section className="settings-card">
         <div className="settings-card-heading">
@@ -1369,7 +1521,7 @@ function Settings({
           <div className="settings-session-copy">
             <strong>{name || "SmartMail user"}</strong>
             <p>
-              {email || "No email address entered"} Â· {role}
+              {email || "No email address entered"} Ã‚Â· {role}
             </p>
           </div>
 

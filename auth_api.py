@@ -1,13 +1,16 @@
 
 import os
+import sys
 import json
-import sqlite3
-import secrets
 import logging
+import secrets
 from pathlib import Path
 
 from flask import Blueprint, jsonify, request, session
 from werkzeug.security import generate_password_hash, check_password_hash
+
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token
 
 from webauthn import (
     generate_registration_options,
@@ -28,121 +31,109 @@ from webauthn.helpers.structs import (
 )
 
 # --------------------------------------------------
-# CONFIGURATION
+# PROJECT PATHS AND CONFIGURATION
 # --------------------------------------------------
+
+FILE_DIR = Path(__file__).resolve().parent
+
+BASE_DIR = FILE_DIR
+for candidate in [FILE_DIR, *FILE_DIR.parents]:
+    if (candidate / "database.py").is_file():
+        BASE_DIR = candidate
+        break
+
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from database import auth_connection, using_postgres, AUTH_DB_PATH
 
 logger = logging.getLogger(__name__)
 
-BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "auth_users.sqlite3"
 SECRET_PATH = BASE_DIR / ".flask_session_secret"
 
-RP_ID = "localhost"
-RP_NAME = "SmartMail Security"
+RP_ID = os.getenv("WEBAUTHN_RP_ID", "localhost")
+RP_NAME = "PhishSense"
+
+GOOGLE_CLIENT_ID = (
+    os.getenv("GOOGLE_CLIENT_ID")
+    or os.getenv("VITE_GOOGLE_CLIENT_ID")
+    or ""
+).strip()
 
 ALLOWED_ORIGINS = {
-    "https://localhost:5173",
-    "https://localhost:5175",
-    "https://127.0.0.1:5173",
-    "https://127.0.0.1:5175",
+    origin.strip().rstrip("/")
+    for origin in os.getenv(
+        "WEBAUTHN_ALLOWED_ORIGINS",
+        (
+            "https://localhost:5173,"
+            "https://localhost:5174,"
+            "https://localhost:5175,"
+            "https://127.0.0.1:5173,"
+            "https://127.0.0.1:5174,"
+            "https://127.0.0.1:5175"
+        ),
+    ).split(",")
+    if origin.strip()
 }
 
 auth_bp = Blueprint("auth_api", __name__)
 
 
+# --------------------------------------------------
+# SECURITY HELPERS
+# --------------------------------------------------
+
 def get_expected_origin():
     origin = request.headers.get("Origin", "").rstrip("/")
 
-    if origin not in ALLOWED_ORIGINS:
-        logger.warning("Rejected untrusted WebAuthn origin: %s", origin)
+    if not origin or origin not in ALLOWED_ORIGINS:
         raise ValueError("Untrusted or missing browser origin.")
 
     return origin
 
 
-# --------------------------------------------------
-# DATABASE
-# --------------------------------------------------
-
-def get_db():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
-
-
-def initialize_database():
-    with get_db() as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT UNIQUE COLLATE NOCASE NOT NULL,
-                password_hash TEXT NOT NULL,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                status TEXT DEFAULT 'Active'
-            )
-        """)
-
-        columns = {
-            row["name"]
-            for row in connection.execute(
-                "PRAGMA table_info(users)"
-            ).fetchall()
-        }
-
-        if "two_factor_enabled" not in columns:
-            connection.execute("""
-                ALTER TABLE users
-                ADD COLUMN two_factor_enabled INTEGER DEFAULT 0
-            """)
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS passkey_credentials (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL,
-                credential_id BLOB UNIQUE NOT NULL,
-                public_key BLOB NOT NULL,
-                sign_count INTEGER DEFAULT 0,
-                transports TEXT DEFAULT '[]',
-                device_name TEXT DEFAULT 'Windows Hello',
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY(user_id)
-                    REFERENCES users(user_id)
-                    ON DELETE CASCADE
-            )
-        """)
-
-        connection.commit()
-
-
 def get_secret_key():
+    configured_secret = os.getenv("FLASK_SECRET_KEY", "").strip()
+
+    if configured_secret:
+        if len(configured_secret) < 32:
+            raise RuntimeError(
+                "FLASK_SECRET_KEY must contain at least 32 characters."
+            )
+        return configured_secret
+
+    if os.getenv("DATABASE_URL"):
+        raise RuntimeError(
+            "FLASK_SECRET_KEY must be configured in production."
+        )
+
     if SECRET_PATH.exists():
-        return SECRET_PATH.read_text(
-            encoding="utf-8"
-        ).strip()
+        secret = SECRET_PATH.read_text(encoding="utf-8").strip()
+        if secret:
+            return secret
 
-    secret = secrets.token_hex(32)
-
-    SECRET_PATH.write_text(
-        secret,
-        encoding="utf-8"
+    raise RuntimeError(
+        "Flask session secret is missing. Configure FLASK_SECRET_KEY "
+        "or restore the local secret file."
     )
 
-    return secret
+
+def get_request_data():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
 
 
-def get_current_user():
-    user_id = session.get("user_id")
+def get_request_credential():
+    data = get_request_data()
+    credential = data.get("credential", data)
+    return credential if isinstance(credential, dict) else {}
 
-    if not user_id:
-        return None
 
-    with get_db() as connection:
-        return connection.execute(
-            "SELECT * FROM users WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
+def account_is_active(user):
+    return (
+        user is not None
+        and str(user["status"]).strip().lower() == "active"
+    )
 
 
 def user_response(user):
@@ -151,35 +142,431 @@ def user_response(user):
         "name": user["name"],
         "email": user["email"],
         "status": user["status"],
-        "two_factor_enabled": bool(
-            user["two_factor_enabled"]
-        ),
+        "two_factor_enabled": bool(user["two_factor_enabled"]),
     }
 
 
-def get_request_credential():
-    data = request.get_json(silent=True) or {}
-    return data.get("credential", data)
+# --------------------------------------------------
+# DATABASE
+# --------------------------------------------------
+
+def get_db():
+    return auth_connection()
+
+
+def initialize_database():
+    if not using_postgres() and not Path(AUTH_DB_PATH).exists():
+        raise RuntimeError(
+            "The existing local authentication database is missing. "
+            "Refusing to create a replacement automatically."
+        )
+
+    if using_postgres():
+        with get_db() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id BIGINT GENERATED BY DEFAULT AS IDENTITY
+                        PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    status TEXT DEFAULT 'Active',
+                    two_factor_enabled BOOLEAN DEFAULT FALSE,
+                    google_sub TEXT
+                )
+            """)
+
+            connection.execute("""
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS two_factor_enabled
+                BOOLEAN DEFAULT FALSE
+            """)
+
+            connection.execute("""
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS google_sub TEXT
+            """)
+
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                users_email_lower_unique
+                ON users (LOWER(email))
+            """)
+
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                users_google_sub_unique
+                ON users (google_sub)
+                WHERE google_sub IS NOT NULL
+            """)
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS passkey_credentials (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY
+                        PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    credential_id BYTEA UNIQUE NOT NULL,
+                    public_key BYTEA NOT NULL,
+                    sign_count BIGINT DEFAULT 0,
+                    transports TEXT DEFAULT '[]',
+                    device_name TEXT DEFAULT 'Passkey',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(user_id)
+                        REFERENCES users(user_id)
+                        ON DELETE CASCADE
+                )
+            """)
+
+    else:
+        with get_db() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    email TEXT UNIQUE COLLATE NOCASE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    status TEXT DEFAULT 'Active',
+                    two_factor_enabled INTEGER DEFAULT 0,
+                    google_sub TEXT
+                )
+            """)
+
+            columns = {
+                row["name"]
+                for row in connection.execute(
+                    "PRAGMA table_info(users)"
+                ).fetchall()
+            }
+
+            if "two_factor_enabled" not in columns:
+                connection.execute("""
+                    ALTER TABLE users
+                    ADD COLUMN two_factor_enabled INTEGER DEFAULT 0
+                """)
+
+            if "google_sub" not in columns:
+                connection.execute("""
+                    ALTER TABLE users ADD COLUMN google_sub TEXT
+                """)
+
+            connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS
+                users_google_sub_unique
+                ON users (google_sub)
+                WHERE google_sub IS NOT NULL
+            """)
+
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS passkey_credentials (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    credential_id BLOB UNIQUE NOT NULL,
+                    public_key BLOB NOT NULL,
+                    sign_count INTEGER DEFAULT 0,
+                    transports TEXT DEFAULT '[]',
+                    device_name TEXT DEFAULT 'Passkey',
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY(user_id)
+                        REFERENCES users(user_id)
+                        ON DELETE CASCADE
+                )
+            """)
+
+
+# --------------------------------------------------
+# USER AND PASSKEY HELPERS
+# --------------------------------------------------
+
+def get_current_user():
+    user_id = session.get("user_id")
+    if not user_id:
+        return None
+
+    with get_db() as connection:
+        return connection.execute(
+            "SELECT * FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
 
 
 def get_user_credentials(user_id):
     with get_db() as connection:
         return connection.execute(
             """
-            SELECT * FROM passkey_credentials
+            SELECT *
+            FROM passkey_credentials
             WHERE user_id = ?
+            ORDER BY id
             """,
-            (user_id,)
+            (user_id,),
         ).fetchall()
 
 
 def credential_descriptors(credentials):
     return [
-        PublicKeyCredentialDescriptor(
-            id=bytes(row["credential_id"])
-        )
+        PublicKeyCredentialDescriptor(id=bytes(row["credential_id"]))
         for row in credentials
     ]
+
+
+def save_passkey(user_id, verification, transports):
+    with get_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO passkey_credentials
+            (
+                user_id, credential_id, public_key, sign_count,
+                transports, device_name
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (credential_id)
+            DO UPDATE SET
+                public_key = excluded.public_key,
+                sign_count = excluded.sign_count,
+                transports = excluded.transports,
+                user_id = excluded.user_id
+            """,
+            (
+                user_id,
+                verification.credential_id,
+                verification.credential_public_key,
+                verification.sign_count,
+                json.dumps(transports),
+                "Passkey",
+            ),
+        )
+
+
+def verify_passkey_for_user(user_id, credential, challenge):
+    credential_id_text = (
+        credential.get("id") or credential.get("rawId")
+    )
+
+    if not credential_id_text:
+        raise ValueError("Passkey credential ID is missing.")
+
+    credential_id = base64url_to_bytes(credential_id_text)
+
+    with get_db() as connection:
+        stored = connection.execute(
+            """
+            SELECT *
+            FROM passkey_credentials
+            WHERE user_id = ? AND credential_id = ?
+            """,
+            (user_id, credential_id),
+        ).fetchone()
+
+    if not stored:
+        raise ValueError("Unknown passkey.")
+
+    verification = verify_authentication_response(
+        credential=credential,
+        expected_challenge=base64url_to_bytes(challenge),
+        expected_rp_id=RP_ID,
+        expected_origin=get_expected_origin(),
+        credential_public_key=bytes(stored["public_key"]),
+        credential_current_sign_count=int(stored["sign_count"]),
+        require_user_verification=True,
+    )
+
+    with get_db() as connection:
+        connection.execute(
+            """
+            UPDATE passkey_credentials
+            SET sign_count = ?
+            WHERE id = ? AND user_id = ?
+            """,
+            (verification.new_sign_count, stored["id"], user_id),
+        )
+
+    return verification
+
+
+# --------------------------------------------------
+# GOOGLE SIGN-IN
+# --------------------------------------------------
+
+@auth_bp.post("/api/auth/google")
+def google_login():
+    if not GOOGLE_CLIENT_ID:
+        logger.error(
+            "Google sign-in attempted but client ID is not configured."
+        )
+        return jsonify({
+            "success": False,
+            "message": "Google sign-in is not configured on the server.",
+        }), 503
+
+    data = get_request_data()
+    credential = str(data.get("credential", "")).strip()
+
+    if not credential:
+        return jsonify({
+            "success": False,
+            "message": "Google credential is missing.",
+        }), 400
+
+    try:
+        google_user = id_token.verify_oauth2_token(
+            credential,
+            google_requests.Request(),
+            GOOGLE_CLIENT_ID,
+        )
+
+        if google_user.get("aud") != GOOGLE_CLIENT_ID:
+            raise ValueError("Google token audience did not match.")
+
+        if google_user.get("email_verified") not in (True, "true"):
+            raise ValueError("Google email is not verified.")
+
+        google_sub = str(google_user.get("sub", "")).strip()
+        email = str(google_user.get("email", "")).strip().lower()
+        name = str(google_user.get("name") or "").strip()
+
+        if not google_sub or not email:
+            raise ValueError("Google account details are incomplete.")
+
+        with get_db() as connection:
+            user = connection.execute(
+                """
+                SELECT *
+                FROM users
+                WHERE google_sub = ?
+                """,
+                (google_sub,),
+            ).fetchone()
+
+            if not user:
+                user = connection.execute(
+                    """
+                    SELECT *
+                    FROM users
+                    WHERE LOWER(email) = LOWER(?)
+                    """,
+                    (email,),
+                ).fetchone()
+
+                if user:
+                    existing_sub = user["google_sub"]
+
+                    if existing_sub and existing_sub != google_sub:
+                        return jsonify({
+                            "success": False,
+                            "message": (
+                                "This email is already linked to another "
+                                "Google account."
+                            ),
+                        }), 409
+
+                    connection.execute(
+                        """
+                        UPDATE users
+                        SET google_sub = ?
+                        WHERE user_id = ?
+                        """,
+                        (google_sub, user["user_id"]),
+                    )
+
+                    user = connection.execute(
+                        """
+                        SELECT *
+                        FROM users
+                        WHERE user_id = ?
+                        """,
+                        (user["user_id"],),
+                    ).fetchone()
+
+                else:
+                    cursor = connection.execute(
+                        """
+                        INSERT INTO users
+                        (
+                            name, email, password_hash,
+                            status, google_sub
+                        )
+                        VALUES (?, ?, ?, 'Active', ?)
+                        RETURNING user_id
+                        """,
+                        (
+                            name or email.split("@")[0],
+                            email,
+                            generate_password_hash(
+                                secrets.token_urlsafe(48)
+                            ),
+                            google_sub,
+                        ),
+                    )
+
+                    new_user_id = cursor.fetchone()["user_id"]
+
+                    user = connection.execute(
+                        """
+                        SELECT *
+                        FROM users
+                        WHERE user_id = ?
+                        """,
+                        (new_user_id,),
+                    ).fetchone()
+
+        if not account_is_active(user):
+            return jsonify({
+                "success": False,
+                "message": "This account is inactive.",
+            }), 403
+
+        session.clear()
+
+        if user["two_factor_enabled"]:
+            credentials = get_user_credentials(user["user_id"])
+
+            if not credentials:
+                return jsonify({
+                    "success": False,
+                    "message": (
+                        "This account requires 2FA but has no registered "
+                        "passkey. Contact support."
+                    ),
+                }), 403
+
+            session["pending_user_id"] = user["user_id"]
+
+            return jsonify({
+                "success": True,
+                "requiresPasskey": True,
+                "requires_passkey": True,
+                "message": "Passkey verification required.",
+            })
+
+        session["user_id"] = user["user_id"]
+
+        return jsonify({
+            "success": True,
+            "user": user_response(user),
+            "message": "Google sign-in successful.",
+        })
+
+    except ValueError as exc:
+        logger.exception(
+            "Google token verification ValueError: %s",
+            type(exc).__name__,
+        )
+        return jsonify({
+            "success": False,
+            "message": "Google sign-in could not be verified.",
+        }), 401
+
+    except Exception as exc:
+        logger.exception(
+            "Google sign-in failed: %s",
+            type(exc).__name__,
+        )
+        return jsonify({
+            "success": False,
+            "message": "Google sign-in failed. Please try again.",
+        }), 500
 
 
 # --------------------------------------------------
@@ -188,7 +575,7 @@ def credential_descriptors(credentials):
 
 @auth_bp.post("/api/auth/register")
 def register():
-    data = request.get_json(silent=True) or {}
+    data = get_request_data()
 
     name = str(data.get("name", "")).strip()
     email = str(data.get("email", "")).strip().lower()
@@ -197,7 +584,19 @@ def register():
     if not name or not email or not password:
         return jsonify({
             "success": False,
-            "message": "All fields are required."
+            "message": "All fields are required.",
+        }), 400
+
+    if len(password) < 8:
+        return jsonify({
+            "success": False,
+            "message": "Password must contain at least 8 characters.",
+        }), 400
+
+    if len(name) > 120 or len(email) > 254:
+        return jsonify({
+            "success": False,
+            "message": "Name or email is too long.",
         }), 400
 
     try:
@@ -207,48 +606,52 @@ def register():
                 INSERT INTO users
                 (name, email, password_hash, status)
                 VALUES (?, ?, ?, 'Active')
+                RETURNING user_id
                 """,
-                (
-                    name,
-                    email,
-                    generate_password_hash(password),
-                )
+                (name, email, generate_password_hash(password)),
             )
 
-            connection.commit()
+            new_user_id = cursor.fetchone()["user_id"]
 
         return jsonify({
             "success": True,
             "message": "Registration successful.",
-            "user_id": cursor.lastrowid,
+            "user_id": new_user_id,
         }), 201
 
-    except sqlite3.IntegrityError:
-        logger.exception(
-            "Account registration database error"
-        )
+    except Exception as error:
+        if "unique" in str(error).lower() or "duplicate" in str(error).lower():
+            return jsonify({
+                "success": False,
+                "message": "An account with this email already exists.",
+            }), 409
 
+        logger.exception("Account registration failed")
         return jsonify({
             "success": False,
-            "message": "An account with this email already exists."
-        }), 409
+            "message": "Registration failed.",
+        }), 500
 
 
 # --------------------------------------------------
-# LOGIN
+# EMAIL AND PASSWORD LOGIN
 # --------------------------------------------------
 
 @auth_bp.post("/api/auth/login")
 def login():
-    data = request.get_json(silent=True) or {}
+    data = get_request_data()
 
     email = str(data.get("email", "")).strip().lower()
     password = str(data.get("password", ""))
 
     with get_db() as connection:
         user = connection.execute(
-            "SELECT * FROM users WHERE email = ?",
-            (email,)
+            """
+            SELECT *
+            FROM users
+            WHERE LOWER(email) = LOWER(?)
+            """,
+            (email,),
         ).fetchone()
 
     if not user or not check_password_hash(
@@ -256,33 +659,42 @@ def login():
     ):
         return jsonify({
             "success": False,
-            "message": "Invalid email or password."
+            "message": "Invalid email or password.",
         }), 401
 
-    if str(user["status"]).strip().lower() != "active":
+    if not account_is_active(user):
         return jsonify({
             "success": False,
-            "message": "This account is inactive."
+            "message": "This account is inactive.",
         }), 403
 
     session.clear()
     session["pending_user_id"] = user["user_id"]
 
     if user["two_factor_enabled"]:
+        credentials = get_user_credentials(user["user_id"])
+
+        if not credentials:
+            session.clear()
+            return jsonify({
+                "success": False,
+                "message": "No passkey is registered. Contact support.",
+            }), 403
+
         return jsonify({
             "success": True,
             "requiresPasskey": True,
             "requires_passkey": True,
-            "message": "Passkey verification required."
+            "message": "Passkey verification required.",
         })
 
+    session.clear()
     session["user_id"] = user["user_id"]
-    session.pop("pending_user_id", None)
 
     return jsonify({
         "success": True,
         "user": user_response(user),
-        "message": "Login successful."
+        "message": "Login successful.",
     })
 
 
@@ -297,7 +709,7 @@ def passkey_login_options():
     if not user_id:
         return jsonify({
             "success": False,
-            "message": "Please enter your email and password first."
+            "message": "Please enter your email and password first.",
         }), 401
 
     credentials = get_user_credentials(user_id)
@@ -305,24 +717,28 @@ def passkey_login_options():
     if not credentials:
         return jsonify({
             "success": False,
-            "message": "No passkey is registered."
+            "message": "No passkey is registered.",
         }), 404
 
-    options = generate_authentication_options(
-        rp_id=RP_ID,
-        allow_credentials=credential_descriptors(
-            credentials
-        ),
-        user_verification=UserVerificationRequirement.PREFERRED,
-    )
+    try:
+        options = generate_authentication_options(
+            rp_id=RP_ID,
+            allow_credentials=credential_descriptors(credentials),
+            user_verification=UserVerificationRequirement.REQUIRED,
+        )
 
-    session["login_challenge"] = bytes_to_base64url(
-        options.challenge
-    )
+        session["login_challenge"] = bytes_to_base64url(
+            options.challenge
+        )
 
-    return jsonify(
-        json.loads(options_to_json(options))
-    )
+        return jsonify(json.loads(options_to_json(options)))
+
+    except Exception:
+        logger.exception("Could not generate passkey login options")
+        return jsonify({
+            "success": False,
+            "message": "Could not start passkey login.",
+        }), 500
 
 
 # --------------------------------------------------
@@ -337,64 +753,24 @@ def passkey_login_verify():
     if not user_id or not challenge:
         return jsonify({
             "success": False,
-            "message": "Login session expired. Please log in again."
+            "message": "Login session expired. Please log in again.",
         }), 401
 
-    credential = get_request_credential()
-
     try:
-        credential_id = base64url_to_bytes(
-            credential["id"]
+        verify_passkey_for_user(
+            user_id,
+            get_request_credential(),
+            challenge,
         )
-
-        with get_db() as connection:
-            stored = connection.execute(
-                """
-                SELECT * FROM passkey_credentials
-                WHERE user_id = ? AND credential_id = ?
-                """,
-                (user_id, credential_id)
-            ).fetchone()
-
-        if not stored:
-            raise ValueError("Unknown passkey.")
-
-        verification = verify_authentication_response(
-            credential=credential,
-            expected_challenge=base64url_to_bytes(
-                challenge
-            ),
-            expected_rp_id=RP_ID,
-            expected_origin=get_expected_origin(),
-            credential_public_key=bytes(
-                stored["public_key"]
-            ),
-            credential_current_sign_count=stored["sign_count"],
-            require_user_verification=False,
-        )
-
-        with get_db() as connection:
-            connection.execute(
-                """
-                UPDATE passkey_credentials
-                SET sign_count = ?
-                WHERE id = ?
-                """,
-                (
-                    verification.new_sign_count,
-                    stored["id"],
-                )
-            )
-            connection.commit()
 
         with get_db() as connection:
             user = connection.execute(
                 "SELECT * FROM users WHERE user_id = ?",
-                (user_id,)
+                (user_id,),
             ).fetchone()
 
-        if not user:
-            raise ValueError("Account no longer exists.")
+        if not account_is_active(user):
+            raise ValueError("This account is inactive.")
 
         session.clear()
         session["user_id"] = user_id
@@ -402,19 +778,36 @@ def passkey_login_verify():
         return jsonify({
             "success": True,
             "user": user_response(user),
-            "message": "Passkey verification successful."
+            "message": "Passkey verification successful.",
         })
 
-    except Exception as error:
-        logger.exception(
-            "Passkey login verification failed"
-        )
-
+    except Exception:
+        logger.exception("Passkey login verification failed")
+        session.clear()
         return jsonify({
             "success": False,
             "message": "Passkey verification failed.",
-            "error": str(error)
         }), 401
+
+
+# --------------------------------------------------
+# CURRENT USER
+# --------------------------------------------------
+
+@auth_bp.get("/api/auth/me")
+def me():
+    user = get_current_user()
+
+    if not user or not account_is_active(user):
+        return jsonify({
+            "success": False,
+            "message": "Not authenticated.",
+        }), 401
+
+    return jsonify({
+        "success": True,
+        "user": user_response(user),
+    })
 
 
 # --------------------------------------------------
@@ -428,26 +821,22 @@ def two_factor_status():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Authentication required."
+            "message": "Authentication required.",
         }), 401
 
-    credentials = get_user_credentials(
-        user["user_id"]
-    )
+    credentials = get_user_credentials(user["user_id"])
 
     return jsonify({
         "success": True,
         "enabled": bool(user["two_factor_enabled"]),
-        "two_factor_enabled": bool(
-            user["two_factor_enabled"]
-        ),
+        "two_factor_enabled": bool(user["two_factor_enabled"]),
         "passkey_registered": len(credentials) > 0,
         "passkey_count": len(credentials),
     })
 
 
 # --------------------------------------------------
-# 2FA ENABLE OPTIONS
+# REGISTER PASSKEY AND ENABLE 2FA
 # --------------------------------------------------
 
 @auth_bp.post("/api/auth/2fa/enable")
@@ -457,42 +846,38 @@ def enable_two_factor():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Authentication required."
+            "message": "Authentication required.",
         }), 401
 
-    credentials = get_user_credentials(
-        user["user_id"]
-    )
+    credentials = get_user_credentials(user["user_id"])
 
-    options = generate_registration_options(
-        rp_id=RP_ID,
-        rp_name=RP_NAME,
-        user_id=str(
-            user["user_id"]
-        ).encode("utf-8"),
-        user_name=user["email"],
-        user_display_name=user["name"],
-        exclude_credentials=credential_descriptors(
-            credentials
-        ),
-        authenticator_selection=AuthenticatorSelectionCriteria(
-            resident_key=ResidentKeyRequirement.PREFERRED,
-            user_verification=UserVerificationRequirement.PREFERRED,
-        ),
-    )
+    try:
+        options = generate_registration_options(
+            rp_id=RP_ID,
+            rp_name=RP_NAME,
+            user_id=str(user["user_id"]).encode("utf-8"),
+            user_name=user["email"],
+            user_display_name=user["name"],
+            exclude_credentials=credential_descriptors(credentials),
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                resident_key=ResidentKeyRequirement.REQUIRED,
+                user_verification=UserVerificationRequirement.REQUIRED,
+            ),
+        )
 
-    session["2fa_registration_challenge"] = (
-        bytes_to_base64url(options.challenge)
-    )
+        session["2fa_registration_challenge"] = (
+            bytes_to_base64url(options.challenge)
+        )
 
-    return jsonify(
-        json.loads(options_to_json(options))
-    )
+        return jsonify(json.loads(options_to_json(options)))
 
+    except Exception:
+        logger.exception("Could not generate 2FA registration options")
+        return jsonify({
+            "success": False,
+            "message": "Could not start passkey registration.",
+        }), 500
 
-# --------------------------------------------------
-# 2FA PASSKEY REGISTRATION VERIFICATION
-# --------------------------------------------------
 
 @auth_bp.post("/api/auth/2fa/passkey/register/verify")
 def verify_two_factor_passkey():
@@ -501,122 +886,60 @@ def verify_two_factor_passkey():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Authentication required."
+            "message": "Authentication required.",
         }), 401
 
-    challenge = session.get(
-        "2fa_registration_challenge"
-    )
+    challenge = session.get("2fa_registration_challenge")
 
     if not challenge:
         return jsonify({
             "success": False,
-            "message": "Registration session expired. Try again."
+            "message": "Registration session expired. Try again.",
         }), 400
 
-    credential = get_request_credential()
-
     try:
+        credential = get_request_credential()
+
         verification = verify_registration_response(
             credential=credential,
-            expected_challenge=base64url_to_bytes(
-                challenge
-            ),
+            expected_challenge=base64url_to_bytes(challenge),
             expected_rp_id=RP_ID,
             expected_origin=get_expected_origin(),
-            require_user_verification=False,
+            require_user_verification=True,
         )
 
-        transports = credential.get(
-            "response", {}
-        ).get("transports", [])
+        transports = credential.get("response", {}).get("transports", [])
+
+        save_passkey(user["user_id"], verification, transports)
 
         with get_db() as connection:
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO passkey_credentials
-                (
-                    user_id,
-                    credential_id,
-                    public_key,
-                    sign_count,
-                    transports,
-                    device_name
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user["user_id"],
-                    verification.credential_id,
-                    verification.credential_public_key,
-                    verification.sign_count,
-                    json.dumps(transports),
-                    "Windows Hello",
-                )
-            )
-
             connection.execute(
                 """
                 UPDATE users
-                SET two_factor_enabled = 1
+                SET two_factor_enabled = TRUE
                 WHERE user_id = ?
                 """,
-                (user["user_id"],)
+                (user["user_id"],),
             )
 
-            connection.commit()
-
-        with get_db() as connection:
-            updated_user = connection.execute(
-                """
-                SELECT two_factor_enabled
-                FROM users
-                WHERE user_id = ?
-                """,
-                (user["user_id"],)
-            ).fetchone()
-
-        if (
-            not updated_user
-            or not updated_user["two_factor_enabled"]
-        ):
-            raise RuntimeError(
-                "Passkey was processed, but the 2FA database "
-                "update could not be confirmed."
-            )
-
-        session.pop(
-            "2fa_registration_challenge",
-            None
-        )
-
-        logger.info(
-            "2FA passkey successfully registered for user_id=%s",
-            user["user_id"]
-        )
+        session.pop("2fa_registration_challenge", None)
 
         return jsonify({
             "success": True,
             "enabled": True,
-            "message": "Passkey registered and 2FA enabled."
+            "message": "Passkey registered and 2FA enabled.",
         })
 
-    except Exception as error:
-        logger.exception(
-            "2FA passkey registration verification failed "
-            "for user_id=%s",
-            user["user_id"]
-        )
-
+    except Exception:
+        logger.exception("2FA passkey registration failed")
         return jsonify({
             "success": False,
             "message": "Passkey registration verification failed.",
-            "error": str(error)
         }), 400
 
 
 # --------------------------------------------------
-# LEGACY PASSKEY REGISTRATION OPTIONS
+# LEGACY PASSKEY REGISTRATION
 # --------------------------------------------------
 
 @auth_bp.post("/api/auth/passkey/register/options")
@@ -626,42 +949,38 @@ def passkey_register_options():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Authentication required."
+            "message": "Authentication required.",
         }), 401
 
-    credentials = get_user_credentials(
-        user["user_id"]
-    )
+    credentials = get_user_credentials(user["user_id"])
 
-    options = generate_registration_options(
-        rp_id=RP_ID,
-        rp_name=RP_NAME,
-        user_id=str(
-            user["user_id"]
-        ).encode("utf-8"),
-        user_name=user["email"],
-        user_display_name=user["name"],
-        exclude_credentials=credential_descriptors(
-            credentials
-        ),
-        authenticator_selection=AuthenticatorSelectionCriteria(
-            resident_key=ResidentKeyRequirement.PREFERRED,
-            user_verification=UserVerificationRequirement.PREFERRED,
-        ),
-    )
+    try:
+        options = generate_registration_options(
+            rp_id=RP_ID,
+            rp_name=RP_NAME,
+            user_id=str(user["user_id"]).encode("utf-8"),
+            user_name=user["email"],
+            user_display_name=user["name"],
+            exclude_credentials=credential_descriptors(credentials),
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                resident_key=ResidentKeyRequirement.REQUIRED,
+                user_verification=UserVerificationRequirement.REQUIRED,
+            ),
+        )
 
-    session["passkey_registration_challenge"] = (
-        bytes_to_base64url(options.challenge)
-    )
+        session["passkey_registration_challenge"] = (
+            bytes_to_base64url(options.challenge)
+        )
 
-    return jsonify(
-        json.loads(options_to_json(options))
-    )
+        return jsonify(json.loads(options_to_json(options)))
 
+    except Exception:
+        logger.exception("Could not generate passkey registration options")
+        return jsonify({
+            "success": False,
+            "message": "Could not start passkey registration.",
+        }), 500
 
-# --------------------------------------------------
-# LEGACY PASSKEY REGISTRATION VERIFICATION
-# --------------------------------------------------
 
 @auth_bp.post("/api/auth/passkey/register/verify")
 def passkey_register_verify():
@@ -670,84 +989,44 @@ def passkey_register_verify():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Authentication required."
+            "message": "Authentication required.",
         }), 401
 
-    challenge = session.get(
-        "passkey_registration_challenge"
-    )
+    challenge = session.get("passkey_registration_challenge")
 
     if not challenge:
         return jsonify({
             "success": False,
-            "message": "Registration session expired."
+            "message": "Registration session expired.",
         }), 400
 
-    credential = get_request_credential()
-
     try:
+        credential = get_request_credential()
+
         verification = verify_registration_response(
             credential=credential,
-            expected_challenge=base64url_to_bytes(
-                challenge
-            ),
+            expected_challenge=base64url_to_bytes(challenge),
             expected_rp_id=RP_ID,
             expected_origin=get_expected_origin(),
-            require_user_verification=False,
+            require_user_verification=True,
         )
 
-        with get_db() as connection:
-            connection.execute(
-                """
-                INSERT OR REPLACE INTO passkey_credentials
-                (
-                    user_id,
-                    credential_id,
-                    public_key,
-                    sign_count,
-                    transports,
-                    device_name
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    user["user_id"],
-                    verification.credential_id,
-                    verification.credential_public_key,
-                    verification.sign_count,
-                    json.dumps(
-                        credential.get(
-                            "response", {}
-                        ).get("transports", [])
-                    ),
-                    "Windows Hello",
-                )
-            )
-            connection.commit()
+        transports = credential.get("response", {}).get("transports", [])
 
-        session.pop(
-            "passkey_registration_challenge",
-            None
-        )
+        save_passkey(user["user_id"], verification, transports)
+        session.pop("passkey_registration_challenge", None)
 
         return jsonify({
             "success": True,
-            "message": "Passkey registered successfully."
+            "message": "Passkey registered successfully.",
         })
 
-    except Exception as error:
-        logger.exception(
-            "Legacy passkey registration verification failed"
-        )
-
+    except Exception:
+        logger.exception("Passkey registration verification failed")
         return jsonify({
             "success": False,
             "message": "Passkey registration failed.",
-            "error": str(error)
         }), 400
-
-
-# --------------------------------------------------
 
 
 # --------------------------------------------------
@@ -761,7 +1040,7 @@ def enable_two_factor_passkey_options():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Please log in again."
+            "message": "Authentication required.",
         }), 401
 
     credentials = get_user_credentials(user["user_id"])
@@ -769,20 +1048,28 @@ def enable_two_factor_passkey_options():
     if not credentials:
         return jsonify({
             "success": False,
-            "message": "No registered passkey was found."
+            "message": "Register a passkey first.",
         }), 400
 
-    options = generate_authentication_options(
-        rp_id=RP_ID,
-        allow_credentials=credential_descriptors(credentials),
-        user_verification=UserVerificationRequirement.REQUIRED,
-    )
+    try:
+        options = generate_authentication_options(
+            rp_id=RP_ID,
+            allow_credentials=credential_descriptors(credentials),
+            user_verification=UserVerificationRequirement.REQUIRED,
+        )
 
-    session["2fa_enable_challenge"] = bytes_to_base64url(
-        options.challenge
-    )
+        session["2fa_enable_challenge"] = (
+            bytes_to_base64url(options.challenge)
+        )
 
-    return jsonify(json.loads(options_to_json(options)))
+        return jsonify(json.loads(options_to_json(options)))
+
+    except Exception:
+        logger.exception("2FA verification options failed")
+        return jsonify({
+            "success": False,
+            "message": "Could not start passkey verification.",
+        }), 500
 
 
 @auth_bp.post("/api/auth/2fa/passkey/enable/verify")
@@ -792,7 +1079,7 @@ def enable_two_factor_passkey_verify():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Please log in again."
+            "message": "Authentication required.",
         }), 401
 
     challenge = session.get("2fa_enable_challenge")
@@ -800,95 +1087,45 @@ def enable_two_factor_passkey_verify():
     if not challenge:
         return jsonify({
             "success": False,
-            "message": "Verification expired. Please try again."
+            "message": "Verification session expired.",
         }), 400
 
     try:
-        credential = get_request_credential()
-
-        if not isinstance(credential, dict):
-            raise ValueError("Invalid passkey response.")
-
-        credential_id_text = (
-            credential.get("id") or credential.get("rawId")
-        )
-
-        if not credential_id_text:
-            raise ValueError("Missing credential ID.")
-
-        credential_id = base64url_to_bytes(credential_id_text)
-
-        with get_db() as connection:
-            stored_credential = connection.execute(
-                """
-                SELECT id, credential_id, public_key, sign_count
-                FROM passkey_credentials
-                WHERE user_id = ? AND credential_id = ?
-                """,
-                (user["user_id"], credential_id)
-            ).fetchone()
-
-        if not stored_credential:
-            raise ValueError("Registered passkey not found.")
-
-        verification = verify_authentication_response(
-            credential=credential,
-            expected_challenge=base64url_to_bytes(challenge),
-            expected_rp_id=RP_ID,
-            expected_origin=get_expected_origin(),
-            credential_public_key=bytes(
-                stored_credential["public_key"]
-            ),
-            credential_current_sign_count=int(
-                stored_credential["sign_count"]
-            ),
-            require_user_verification=True,
+        verify_passkey_for_user(
+            user["user_id"],
+            get_request_credential(),
+            challenge,
         )
 
         with get_db() as connection:
-            connection.execute(
-                """
-                UPDATE passkey_credentials
-                SET sign_count = ?
-                WHERE id = ? AND user_id = ?
-                """,
-                (
-                    verification.new_sign_count,
-                    stored_credential["id"],
-                    user["user_id"]
-                )
-            )
-
             connection.execute(
                 """
                 UPDATE users
-                SET two_factor_enabled = 1
+                SET two_factor_enabled = TRUE
                 WHERE user_id = ?
                 """,
-                (user["user_id"],)
+                (user["user_id"],),
             )
-
-            connection.commit()
 
         session.pop("2fa_enable_challenge", None)
 
         return jsonify({
             "success": True,
             "enabled": True,
-            "message": "Two-factor authentication enabled successfully."
+            "message": "Two-factor authentication enabled.",
         })
 
     except Exception:
-        logger.exception("Existing passkey verification for 2FA failed")
+        logger.exception("Existing passkey verification failed")
         session.pop("2fa_enable_challenge", None)
-
         return jsonify({
             "success": False,
-            "message": "Passkey verification failed. Please try again."
+            "message": "Passkey verification failed. 2FA was not enabled.",
         }), 400
 
 
-# DISABLE 2FA
+# --------------------------------------------------
+# DISABLE 2FA: PASSWORD THEN PASSKEY
 # --------------------------------------------------
 
 @auth_bp.post("/api/auth/2fa/disable")
@@ -898,36 +1135,106 @@ def disable_two_factor():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Authentication required."
+            "message": "Authentication required.",
         }), 401
 
-    data = request.get_json(silent=True) or {}
-    password = str(data.get("password", ""))
+    password = str(get_request_data().get("password", ""))
 
-    if not password or not check_password_hash(
-        user["password_hash"], password
-    ):
+    if not check_password_hash(user["password_hash"], password):
         return jsonify({
             "success": False,
-            "message": "Enter your current password to disable 2FA."
+            "message": "Current password is incorrect.",
         }), 403
 
-    with get_db() as connection:
-        connection.execute(
-            """
-            UPDATE users
-            SET two_factor_enabled = 0
-            WHERE user_id = ?
-            """,
-            (user["user_id"],)
-        )
-        connection.commit()
+    credentials = get_user_credentials(user["user_id"])
 
-    return jsonify({
-        "success": True,
-        "enabled": False,
-        "message": "Two-factor authentication disabled."
-    })
+    if not credentials:
+        return jsonify({
+            "success": False,
+            "message": "No passkey is available to verify this request.",
+        }), 403
+
+    try:
+        options = generate_authentication_options(
+            rp_id=RP_ID,
+            allow_credentials=credential_descriptors(credentials),
+            user_verification=UserVerificationRequirement.REQUIRED,
+        )
+
+        session["2fa_disable_challenge"] = (
+            bytes_to_base64url(options.challenge)
+        )
+        session["2fa_disable_user_id"] = user["user_id"]
+
+        result = json.loads(options_to_json(options))
+        result["success"] = True
+        result["requiresPasskey"] = True
+        result["message"] = "Verify your passkey to disable 2FA."
+
+        return jsonify(result)
+
+    except Exception:
+        logger.exception("Could not start 2FA disable verification")
+        return jsonify({
+            "success": False,
+            "message": "Could not start passkey verification.",
+        }), 500
+
+
+@auth_bp.post("/api/auth/2fa/disable/verify")
+def disable_two_factor_verify():
+    user = get_current_user()
+
+    if not user:
+        return jsonify({
+            "success": False,
+            "message": "Authentication required.",
+        }), 401
+
+    challenge = session.get("2fa_disable_challenge")
+    pending_user_id = session.get("2fa_disable_user_id")
+
+    if not challenge or pending_user_id != user["user_id"]:
+        return jsonify({
+            "success": False,
+            "message": "Verification session expired. Try again.",
+        }), 400
+
+    try:
+        verify_passkey_for_user(
+            user["user_id"],
+            get_request_credential(),
+            challenge,
+        )
+
+        with get_db() as connection:
+            connection.execute(
+                """
+                UPDATE users
+                SET two_factor_enabled = FALSE
+                WHERE user_id = ?
+                """,
+                (user["user_id"],),
+            )
+
+        session.pop("2fa_disable_challenge", None)
+        session.pop("2fa_disable_user_id", None)
+
+        return jsonify({
+            "success": True,
+            "enabled": False,
+            "message": "Two-factor authentication disabled.",
+        })
+
+    except Exception:
+        logger.exception("2FA disable passkey verification failed")
+        session.pop("2fa_disable_challenge", None)
+        session.pop("2fa_disable_user_id", None)
+
+        return jsonify({
+            "success": False,
+            "message": "Passkey verification failed. 2FA remains enabled.",
+        }), 400
 
 
 # --------------------------------------------------
@@ -941,32 +1248,23 @@ def change_password():
     if not user:
         return jsonify({
             "success": False,
-            "message": "Authentication required."
+            "message": "Authentication required.",
         }), 401
 
-    data = request.get_json(silent=True) or {}
+    data = get_request_data()
+    current_password = str(data.get("currentPassword", ""))
+    new_password = str(data.get("newPassword", ""))
 
-    current_password = str(
-        data.get("currentPassword", "")
-    )
-
-    new_password = str(
-        data.get("newPassword", "")
-    )
-
-    if not check_password_hash(
-        user["password_hash"],
-        current_password
-    ):
+    if not check_password_hash(user["password_hash"], current_password):
         return jsonify({
             "success": False,
-            "message": "Current password is incorrect."
+            "message": "Current password is incorrect.",
         }), 403
 
     if len(new_password) < 8:
         return jsonify({
             "success": False,
-            "message": "New password must contain at least 8 characters."
+            "message": "New password must contain at least 8 characters.",
         }), 400
 
     with get_db() as connection:
@@ -976,36 +1274,12 @@ def change_password():
             SET password_hash = ?
             WHERE user_id = ?
             """,
-            (
-                generate_password_hash(new_password),
-                user["user_id"],
-            )
+            (generate_password_hash(new_password), user["user_id"]),
         )
-        connection.commit()
 
     return jsonify({
         "success": True,
-        "message": "Password changed successfully."
-    })
-
-
-# --------------------------------------------------
-# CURRENT USER
-# --------------------------------------------------
-
-@auth_bp.get("/api/auth/me")
-def me():
-    user = get_current_user()
-
-    if not user:
-        return jsonify({
-            "success": False,
-            "message": "Not authenticated."
-        }), 401
-
-    return jsonify({
-        "success": True,
-        "user": user_response(user)
+        "message": "Password changed successfully.",
     })
 
 
@@ -1019,7 +1293,7 @@ def logout():
 
     return jsonify({
         "success": True,
-        "message": "Logged out successfully."
+        "message": "Logged out successfully.",
     })
 
 
@@ -1030,11 +1304,28 @@ def logout():
 def init_auth(app):
     app.secret_key = get_secret_key()
 
+    production = bool(os.getenv("DATABASE_URL"))
+
     app.config.update(
         SESSION_COOKIE_HTTPONLY=True,
-        SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=True,
+        SESSION_COOKIE_SAMESITE=os.getenv(
+            "SESSION_COOKIE_SAMESITE",
+            "None" if production else "Lax",
+        ),
     )
 
     initialize_database()
-    app.register_blueprint(auth_bp)
+
+    if "auth_api" not in app.blueprints:
+        app.register_blueprint(auth_bp)
+
+    logger.info("Authentication initialized.")
+    logger.info(
+        "Authentication database type: %s",
+        "PostgreSQL" if using_postgres() else "SQLite",
+    )
+    logger.info(
+        "Google sign-in configured: %s",
+        bool(GOOGLE_CLIENT_ID),
+    )

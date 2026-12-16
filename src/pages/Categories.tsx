@@ -1,4 +1,6 @@
 
+import { API_BASE } from "../api";
+
 import {
   BriefcaseBusiness,
   CheckCircle2,
@@ -15,9 +17,20 @@ import {
   AlertCircle,
   ArrowLeft,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
 
-const API_URL = "https://127.0.0.1:5000/api/poc4/categorize-inbox";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
+const API_URL = `${API_BASE}/api/poc4/categorize-inbox`;
+
+type CategoriesProps = {
+  userId?: string | number | null;
+};
 
 type CategoryDefinition = {
   name: string;
@@ -270,7 +283,12 @@ function extractEmails(payload: unknown): CategoryEmail[] {
     .map((item, index) => normalizeEmail(item, index));
 }
 
-function Categories() {
+function Categories({ userId }: CategoriesProps) {
+  const activeUserId =
+    userId === null || userId === undefined
+      ? ""
+      : String(userId);
+
   const [emails, setEmails] = useState<CategoryEmail[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(
     null
@@ -282,81 +300,129 @@ function Categories() {
   const [error, setError] = useState("");
   const [lastUpdated, setLastUpdated] = useState("");
 
-  const loadCategorizedEmails = useCallback(async () => {
-    setLoading(true);
-    setError("");
+  // Prevent an older request from replacing data from a newer request/account.
+  const requestSequence = useRef(0);
 
-    try {
-      const response = await fetch(API_URL, {
-        method: "GET",
-        headers: { Accept: "application/json" },
-      });
+  const loadCategorizedEmails = useCallback(
+    async (signal?: AbortSignal) => {
+      const requestId = ++requestSequence.current;
 
-      const payload: unknown = await response.json();
+      setLoading(true);
+      setError("");
 
-      if (!response.ok) {
-        const message =
-          payload && typeof payload === "object"
-            ? readString(payload as Record<string, unknown>, [
-                "error",
-                "message",
-              ])
-            : "";
+      try {
+        const response = await fetch(API_URL, {
+          method: "GET",
+          headers: {
+            Accept: "application/json",
+          },
+          credentials: "include",
+          cache: "no-store",
+          signal,
+        });
 
-        throw new Error(
-          message || `Server returned HTTP ${response.status}.`
+        const payload: unknown = await response.json();
+
+        // Ignore responses belonging to an outdated request.
+        if (requestId !== requestSequence.current) return;
+
+        if (!response.ok) {
+          const message =
+            payload && typeof payload === "object"
+              ? readString(payload as Record<string, unknown>, [
+                  "error",
+                  "message",
+                ])
+              : "";
+
+          throw new Error(
+            message || `Server returned HTTP ${response.status}.`
+          );
+        }
+
+        if (
+          payload &&
+          typeof payload === "object" &&
+          !Array.isArray(payload) &&
+          (payload as Record<string, unknown>).success === false
+        ) {
+          throw new Error(
+            readString(
+              payload as Record<string, unknown>,
+              ["error", "message"],
+              "The backend could not categorize the emails."
+            )
+          );
+        }
+
+        const result = extractEmails(payload);
+
+        console.log("POC4 active frontend user ID:", activeUserId);
+        console.log("POC4 API payload:", payload);
+        console.log("POC4 extracted emails:", result.length);
+        console.log(
+          "POC4 normalized categories:",
+          result.map((email) => ({
+            id: email.id,
+            category: email.category,
+            originalCategory: email.raw.primary_category,
+          }))
         );
-      }
 
-      if (
-        payload &&
-        typeof payload === "object" &&
-        !Array.isArray(payload) &&
-        (payload as Record<string, unknown>).success === false
-      ) {
-        throw new Error(
-          readString(
-            payload as Record<string, unknown>,
-            ["error", "message"],
-            "The backend could not categorize the emails."
-          )
+        if (requestId !== requestSequence.current) return;
+
+        setEmails(result);
+        setLastUpdated(new Date().toLocaleTimeString());
+
+        if (result.length === 0) {
+          console.warn("POC4 returned no extractable email records.");
+        }
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          err.name === "AbortError"
+        ) {
+          return;
+        }
+
+        if (requestId !== requestSequence.current) return;
+
+        console.error("POC4 loading failed:", err);
+
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Unable to connect to the email categorization service."
         );
+      } finally {
+        if (requestId === requestSequence.current) {
+          setLoading(false);
+        }
       }
+    },
+    [activeUserId]
+  );
 
-      const result = extractEmails(payload);
-
-      console.log("POC4 API payload:", payload);
-      console.log("POC4 extracted emails:", result.length);
-      console.log(
-        "POC4 normalized categories:",
-        result.map((email) => ({
-          id: email.id,
-          category: email.category,
-          originalCategory: email.raw.primary_category,
-        }))
-      );
-
-      setEmails(result);
-      setLastUpdated(new Date().toLocaleTimeString());
-
-      if (result.length === 0) {
-        console.warn("POC4 returned no extractable email records.");
-      }
-    } catch (err) {
-      console.error("POC4 loading failed:", err);
-
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to connect to the email categorization service."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
+  // Clear the previous account's data and fetch again whenever the
+  // authenticated frontend user changes or this page is mounted.
   useEffect(() => {
-    void loadCategorizedEmails();
+    const controller = new AbortController();
+
+    setEmails([]);
+    setSelectedCategory(null);
+    setSelectedEmail(null);
+    setError("");
+    setLastUpdated("");
+    setLoading(true);
+
+    void loadCategorizedEmails(controller.signal);
+
+    return () => {
+      controller.abort();
+
+      // Invalidate any request that may finish after this account changes.
+      requestSequence.current += 1;
+    };
   }, [loadCategorizedEmails]);
 
   const categoryCounts = useMemo(() => {
