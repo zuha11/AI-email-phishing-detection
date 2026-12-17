@@ -811,6 +811,75 @@ def me():
 
 
 # --------------------------------------------------
+# UPDATE CURRENT USER PROFILE
+# --------------------------------------------------
+
+@auth_bp.put("/api/auth/profile")
+def update_profile():
+    user = get_current_user()
+
+    if not user or not account_is_active(user):
+        return jsonify({
+            "success": False,
+            "message": "Authentication required.",
+        }), 401
+
+    data = get_request_data()
+    name = str(data.get("name", "")).strip()
+
+    if not name:
+        return jsonify({
+            "success": False,
+            "message": "Please enter your full name.",
+        }), 400
+
+    if len(name) > 120:
+        return jsonify({
+            "success": False,
+            "message": "Name cannot exceed 120 characters.",
+        }), 400
+
+    try:
+        with get_db() as connection:
+            connection.execute(
+                """
+                UPDATE users
+                SET name = ?
+                WHERE user_id = ?
+                """,
+                (name, user["user_id"]),
+            )
+
+            updated_user = connection.execute(
+                """
+                SELECT *
+                FROM users
+                WHERE user_id = ?
+                """,
+                (user["user_id"],),
+            ).fetchone()
+
+        if not updated_user:
+            return jsonify({
+                "success": False,
+                "message": "Updated profile could not be retrieved.",
+            }), 500
+
+        return jsonify({
+            "success": True,
+            "message": "Profile updated successfully.",
+            "user": user_response(updated_user),
+        })
+
+    except Exception:
+        logger.exception("Profile update failed")
+        return jsonify({
+            "success": False,
+            "message": "Unable to save profile changes.",
+        }), 500
+
+
+# --------------------------------------------------
 # 2FA STATUS
 # --------------------------------------------------
 

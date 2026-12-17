@@ -26,6 +26,7 @@ type SpamPhishingProps = {
 
 type Threat = {
   id: string | number;
+  emailId?: string;
   sender: string;
   subject: string;
   type: "PHISHING" | "REVIEW" | "SPAM" | "FLOODING";
@@ -116,7 +117,7 @@ const demoThreats: Threat[] = [
   {
     id: 5,
     sender: "ICICI Bank Security",
-    subject: "Unusual Login Activity Ã¢â‚¬â€ Verify Your Account",
+    subject: "Unusual Login Activity ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Verify Your Account",
     type: "PHISHING",
     email: "security@icici-account-alert.example",
     category: "Banking / Finance",
@@ -166,7 +167,7 @@ function mapPOC6Results(results: POC6Result[]): Threat[] {
       subject: result.subject || "Email flooding alert",
       type: "FLOODING",
       email: result.sender || "Sender unavailable",
-      category: "POC6 Ã¢â‚¬â€ Email Flooding Detection",
+      category: "POC6 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Email Flooding Detection",
       reason: [
         result.classification || "Email flooding pattern detected.",
         getReasons(result.reasons),
@@ -194,6 +195,49 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     "ALL" | "PHISHING" | "REVIEW" | "SPAM" | "FLOODING"
   >("ALL");
   const [showMoreOptions, setShowMoreOptions] = useState(false);
+
+  const [feedbackThreat, setFeedbackThreat] = useState<Threat | null>(null);
+  const [feedbackType, setFeedbackType] = useState<"HELPFUL" | "NOT_HELPFUL">("HELPFUL");
+  const [feedbackComment, setFeedbackComment] = useState("");
+  const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
+  const [feedbackMessage, setFeedbackMessage] = useState("");
+  const [feedbackError, setFeedbackError] = useState("");
+
+  const submitFeedback = async () => {
+    if (!feedbackThreat?.emailId || feedbackSubmitting) return;
+
+    setFeedbackSubmitting(true);
+    setFeedbackError("");
+    setFeedbackMessage("");
+
+    try {
+      const response = await fetch(`${API_BASE}/api/feedback`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email_id: feedbackThreat.emailId,
+          classification: feedbackThreat.type,
+          feedback_type: feedbackType,
+          comment: feedbackComment.trim(),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok || data.success === false) {
+        throw new Error(data.message || data.error || "Could not submit feedback.");
+      }
+
+      setFeedbackMessage("Thank you! Your feedback was submitted successfully.");
+    } catch (error) {
+      setFeedbackError(
+        error instanceof Error ? error.message : "Could not submit feedback."
+      );
+    } finally {
+      setFeedbackSubmitting(false);
+    }
+  };
 
   const [floodingThreats, setFloodingThreats] = useState<Threat[]>([]);
   const [classificationThreats, setClassificationThreats] = useState<Threat[]>([]);
@@ -227,6 +271,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
 
         return [{
           id: `classified-${email.id ?? email.email_id ?? index}`,
+          emailId: String(email.id ?? email.email_id ?? ""),
           sender,
           subject: email.subject || "(No subject)",
           type,
@@ -442,6 +487,28 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     <div className="spam-phishing-page">
       <style>{`
         .spam-phishing-page {
+        .spam-phishing-page .sp-feedback-actions button {
+          display: inline-flex !important;
+          visibility: visible !important;
+          opacity: 1 !important;
+          min-height: 46px !important;
+          font-size: 14px !important;
+          font-weight: 700 !important;
+          position: relative !important;
+          z-index: 2 !important;
+        }
+
+        .spam-phishing-page .sp-feedback-actions button:first-child {
+          background: #7046d9 !important;
+          color: #ffffff !important;
+          border: none !important;
+        }
+
+        .spam-phishing-page .sp-feedback-actions button:last-child {
+          background: #ffffff !important;
+          color: #334155 !important;
+          border: 1px solid #64748b !important;
+        }
           min-height: 100vh;
           width: 100%;
           box-sizing: border-box;
@@ -814,7 +881,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Activity size={17} />
-            <strong>POC6 Ã¢â‚¬â€ Email Flooding Detection</strong>
+            <strong>POC6 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Email Flooding Detection</strong>
           </div>
           <p style={{ margin: "6px 0 0" }}>{scanError || scanMessage}</p>
           <p style={{ margin: "4px 0 0" }}>
@@ -966,7 +1033,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
           }}
         >
           <h2 style={{ fontSize: 17, margin: "0 0 6px" }}>
-            Email Flooding Ã¢â‚¬â€ Risk Level Chart
+            Email Flooding ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Risk Level Chart
           </h2>
 
           <p
@@ -1368,7 +1435,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                     >
                       {threat.category}
                       {threat.timestamp
-                        ? ` Ã¢â‚¬Â¢ ${new Date(threat.timestamp).toLocaleString()}`
+                        ? ` ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ ${new Date(threat.timestamp).toLocaleString()}`
                         : ""}
                     </span>
                   </div>
@@ -1393,11 +1460,164 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                 >
                   Review <ChevronRight size={15} />
                 </button>
+
+                {!threat.isDemo && threat.emailId &&
+                  ["SPAM", "PHISHING", "REVIEW"].includes(threat.type) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedbackThreat(threat);
+                        setFeedbackType("HELPFUL");
+                        setFeedbackComment("");
+                        setFeedbackError("");
+                        setFeedbackMessage("");
+                      }}
+                      style={{
+                        border: "1px solid #dfe4ff",
+                        color: "#7046d9",
+                        background: "#f7f3ff",
+                        borderRadius: 9,
+                        padding: "9px 13px",
+                        cursor: "pointer",
+                        fontWeight: 700,
+                      }}
+                    >
+                      Feedback
+                    </button>
+                  )}
               </div>
             ))
           )}
         </section>
       </main>
+
+      {feedbackThreat && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 300,
+            background: "#11182788",
+            display: "grid",
+            placeItems: "center",
+            padding: 16,
+          }}
+          onClick={() => setFeedbackThreat(null)}
+        >
+          <section
+            className="sp-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="feedback-title"
+            onClick={(event) => event.stopPropagation()}
+            style={{
+              background: "#fff",
+              color: "#222",
+              borderRadius: 16,
+              padding: 24,
+              width: "100%",
+              maxWidth: 430,
+              maxHeight: "90vh",
+              overflowY: "auto",
+            }}
+          >
+            <h2 id="feedback-title">Share your feedback</h2>
+            <p>Was this {feedbackThreat.type} classification helpful?</p>
+
+            <label style={{ display: "block", marginBottom: 10 }}>
+              <input
+                type="radio"
+                checked={feedbackType === "HELPFUL"}
+                onChange={() => setFeedbackType("HELPFUL")}
+              /> Helpful
+            </label>
+
+            <label style={{ display: "block", marginBottom: 12 }}>
+              <input
+                type="radio"
+                checked={feedbackType === "NOT_HELPFUL"}
+                onChange={() => setFeedbackType("NOT_HELPFUL")}
+              /> Not helpful
+            </label>
+
+            <textarea
+              value={feedbackComment}
+              onChange={(event) => setFeedbackComment(event.target.value)}
+              placeholder="Additional comments (optional)"
+              rows={4}
+              style={{ width: "100%", padding: 10, borderRadius: 8 }}
+            />
+
+            {feedbackError && (
+              <p style={{ color: "#c62828" }}>{feedbackError}</p>
+            )}
+            {feedbackMessage && (
+              <p style={{ color: "#23834e" }}>{feedbackMessage}</p>
+            )}
+
+            <div
+              className="sp-feedback-actions"
+              style={{
+                display: "flex",
+                gap: 12,
+                marginTop: 22,
+                justifyContent: "flex-end",
+                alignItems: "center",
+                width: "100%",
+                flexWrap: "wrap",
+              }}
+            >
+              <button
+                type="button"
+                disabled={feedbackSubmitting || !!feedbackMessage}
+                onClick={submitFeedback}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minWidth: 145,
+                  minHeight: 46,
+                  padding: "12px 20px",
+                  border: "none",
+                  borderRadius: 9,
+                  backgroundColor: "#7046d9",
+                  color: "#ffffff",
+                  fontSize: 14,
+                  fontWeight: 700,
+                  cursor: feedbackSubmitting || !!feedbackMessage
+                    ? "not-allowed"
+                    : "pointer",
+                  opacity: feedbackSubmitting || !!feedbackMessage ? 0.65 : 1,
+                }}
+              >
+                {feedbackSubmitting ? "Submitting..." : "Submit Feedback"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFeedbackThreat(null)}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  minWidth: 105,
+                  minHeight: 46,
+                  padding: "12px 20px",
+                  border: "1px solid #64748b",
+                  borderRadius: 9,
+                  backgroundColor: "#ffffff",
+                  color: "#334155",
+                  fontSize: 14,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
 
       {selectedThreat && (
         <div
@@ -1622,3 +1842,4 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     </div>
   );
 }
+
