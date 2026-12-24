@@ -1,4 +1,4 @@
-﻿import { API_BASE } from "../api";
+import { API_BASE } from "../api";
 import {
   useCallback,
   useEffect,
@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 
 type SpamPhishingProps = {
+  userId?: string;
   onAddAnotherAccount?: () => void;
 };
 
@@ -30,6 +31,7 @@ type Threat = {
   sender: string;
   subject: string;
   type: "PHISHING" | "REVIEW" | "SPAM" | "FLOODING";
+  riskLevel?: string;
   email: string;
   category: string;
   reason: string;
@@ -39,8 +41,8 @@ type Threat = {
 };
 
 type GmailEmail = {
-  id?: string | number;
-  email_id?: string | number;
+  id: string | number | undefined;
+  email_id: string | number | undefined;
   sender?: string;
   subject?: string;
   preview?: string;
@@ -48,8 +50,8 @@ type GmailEmail = {
   read_status?: string;
 };
 type CachedClassificationEmail = {
-  id?: string | number;
-  email_id?: string | number;
+  id: string | number | undefined;
+  email_id: string | number | undefined;
   sender?: string;
   address?: string;
   subject?: string;
@@ -61,7 +63,8 @@ type CachedClassificationEmail = {
 };
 
 type POC6Result = {
-  sender?: string;
+    id?: string | number;
+sender?: string;
   subject?: string;
   timestamp?: string;
   risk_level?: string;
@@ -117,7 +120,7 @@ const demoThreats: Threat[] = [
   {
     id: 5,
     sender: "ICICI Bank Security",
-    subject: "Unusual Login Activity ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Verify Your Account",
+    subject: "Unusual Login Activity ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Verify Your Account",
     type: "PHISHING",
     email: "security@icici-account-alert.example",
     category: "Banking / Finance",
@@ -156,40 +159,27 @@ function getReasons(value: POC6Result["reasons"]): string {
 }
 
 function mapPOC6Results(results: POC6Result[]): Threat[] {
-  return results
-    .filter((result) => {
-      const risk = String(result.risk_level || "").toUpperCase();
-      return risk === "HIGH" || risk === "MEDIUM";
-    })
-    .map((result, index) => ({
-      id: 10000 + index,
-      sender: result.sender || "Unknown sender",
-      subject: result.subject || "Email flooding alert",
-      type: "FLOODING",
-      email: result.sender || "Sender unavailable",
-      category: "POC6 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Email Flooding Detection",
-      reason: [
-        result.classification || "Email flooding pattern detected.",
-        getReasons(result.reasons),
-        result.email_count !== undefined
-          ? `Emails from sender in detected window: ${result.email_count}.`
-          : "",
-        result.similar_count !== undefined
-          ? `Similar emails detected: ${result.similar_count}.`
-          : "",
-      ]
-        .filter(Boolean)
-        .join(" "),
-      riskScore:
-        typeof result.risk_score === "number"
-          ? result.risk_score
-          : undefined,
-      timestamp: result.timestamp,
-    }));
+  return results.map((result, index) => ({
+    id: result.id ?? (10000 + index),
+    sender: result.sender || "Unknown sender",
+    subject: result.subject || "Email flooding alert",
+    type: "FLOODING",
+    riskLevel: String(result.risk_level || "").trim().toUpperCase(),
+    email: result.sender || "Sender unavailable",
+    category: "POC6 Email Flooding",
+    reason: getReasons(result.reasons),
+    riskScore:
+      typeof result.risk_score === "number"
+        ? result.risk_score
+        : undefined,
+    timestamp: result.timestamp,
+  }));
 }
 
-export default function SpamPhishing(_props: SpamPhishingProps) {
+export default function SpamPhishing({ userId }: SpamPhishingProps) {
   const [selectedThreat, setSelectedThreat] = useState<Threat | null>(null);
+const [selectedRiskLevel, setSelectedRiskLevel] = useState<"HIGH" | "MEDIUM" | "LOW" | null>(null);
+void selectedRiskLevel;
   const [searchText, setSearchText] = useState("");
   const [filter, setFilter] = useState<
     "ALL" | "PHISHING" | "REVIEW" | "SPAM" | "FLOODING"
@@ -243,7 +233,13 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
   const [classificationThreats, setClassificationThreats] = useState<Threat[]>([]);
   const loadClassificationThreats = useCallback(() => {
     try {
-      const raw = localStorage.getItem("smartmail_classified_emails_v6");
+      if (!userId) {
+        setClassificationThreats([]);
+        return;
+      }
+
+      const cacheKey = `smartmail_classified_emails_v10_user_${userId}`;
+      const raw = localStorage.getItem(cacheKey);
       const cached: CachedClassificationEmail[] = raw ? JSON.parse(raw) : [];
 
       if (!Array.isArray(cached)) {
@@ -291,7 +287,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     } catch (error) {
       console.error("Could not load POC2/POC3 classifications:", error);
     }
-  }, []);
+  }, [userId]);
 
   useEffect(() => {
     loadClassificationThreats();
@@ -304,6 +300,135 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
       window.removeEventListener("focus", loadClassificationThreats);
     };
   }, [loadClassificationThreats]);
+
+
+  const historySyncSignatureRef = useRef("");
+
+  // Restore and persist account-scoped SPAM/PHISHING history.
+  useEffect(() => {
+    if (!userId) {
+      historySyncSignatureRef.current = "";
+      return;
+    }
+
+    const eligible = classificationThreats.filter(
+      (threat) =>
+        (threat.type === "SPAM" || threat.type === "PHISHING") &&
+        Boolean(threat.emailId)
+    );
+
+    const signature =
+      `${userId}|` +
+      eligible.map((threat) => threat.emailId).sort().join("|");
+
+    if (historySyncSignatureRef.current === signature) return;
+    historySyncSignatureRef.current = signature;
+
+    let cancelled = false;
+
+    const syncThreatHistory = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/api/threat-history`, {
+          method: "GET",
+          credentials: "include",
+        });
+
+        if (!response.ok) {
+          throw new Error(`Threat history request failed (${response.status}).`);
+        }
+
+        const data = await response.json();
+        if (cancelled || data.success !== true) return;
+
+        const scannedIds: string[] = Array.isArray(data.scanned_ids)
+          ? data.scanned_ids.map((id: unknown) => String(id))
+          : [];
+
+        const savedThreats: Threat[] = Array.isArray(data.threats)
+          ? data.threats.flatMap((saved: Record<string, unknown>, index: number) => {
+              const type = String(saved.type || "").toUpperCase();
+              const emailId = String(saved.emailId || scannedIds[index] || "");
+
+              if (
+                (type !== "SPAM" && type !== "PHISHING") ||
+                !emailId
+              ) {
+                return [];
+              }
+
+              return [{
+                id: saved.id as string | number ?? `history-${emailId}`,
+                emailId,
+                sender: String(saved.sender || "Unknown sender"),
+                subject: String(saved.subject || "(No subject)"),
+                type,
+                email: String(saved.email || saved.sender || ""),
+                category: String(saved.category || type),
+                reason: String(saved.reason || "Restored from saved threat history."),
+                timestamp: convertTimestamp(saved.time as string) ?? undefined,
+              }];
+            })
+          : [];
+
+        if (savedThreats.length > 0) {
+          setClassificationThreats((current) => {
+            const existingIds = new Set(
+              current.map((threat) => threat.emailId).filter(Boolean)
+            );
+
+            return [
+              ...current,
+              ...savedThreats.filter(
+                (threat) => !existingIds.has(threat.emailId)
+              ),
+            ];
+          });
+        }
+
+        const scanned = new Set(scannedIds);
+
+        for (const threat of eligible) {
+          if (cancelled || scanned.has(threat.emailId!)) continue;
+
+          const saveResponse = await fetch(`${API_BASE}/api/threat-history`, {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              email_id: threat.emailId,
+              threat: {
+                id: threat.id,
+                sender: threat.sender,
+                subject: threat.subject,
+                type: threat.type,
+                email: threat.email,
+                category: threat.category,
+                reason: threat.reason,
+                body: "",
+                time: threat.timestamp || new Date().toISOString(),
+                spamPrediction: threat.type === "SPAM",
+                phishingPrediction: threat.type === "PHISHING",
+              },
+            }),
+          });
+
+          if (!saveResponse.ok) {
+            console.warn("Could not save a threat history record.");
+          }
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Threat history sync failed:", error);
+        }
+      }
+    };
+
+    void syncThreatHistory();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, classificationThreats]);
 
   const [emailsAnalysed, setEmailsAnalysed] = useState(0);
   const [highRisk, setHighRisk] = useState(0);
@@ -391,40 +516,62 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
         `Running POC6 on ${emailsForPOC6.length} Gmail records...`
       );
 
-      const poc6Response = await fetch(`${API_BASE}/api/poc6/detect`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          emails: emailsForPOC6,
-        }),
-      });
+      const combinedResults: POC6Result[] = [];
+      let analysedTotal = 0;
+      let highRiskTotal = 0;
+      let mediumRiskTotal = 0;
+      let lowRiskTotal = 0;
 
-      const data: POC6Response = await poc6Response.json();
+      const batchSize = 500;
+      const totalBatches = Math.ceil(emailsForPOC6.length / batchSize);
 
-      if (!poc6Response.ok || data.success === false) {
-        throw new Error(
-          data.error ||
-            data.message ||
-            `POC6 request failed with status ${poc6Response.status}.`
+      for (let start = 0; start < emailsForPOC6.length; start += batchSize) {
+        const batch = emailsForPOC6.slice(start, start + batchSize);
+        const batchNumber = Math.floor(start / batchSize) + 1;
+
+        setScanMessage(
+          `Running POC6 batch ${batchNumber} of ${totalBatches} (${batch.length} emails)...`
         );
+
+        const poc6Response = await fetch(`${API_BASE}/api/poc6/detect`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            emails: batch,
+          }),
+        });
+
+        const data: POC6Response = await poc6Response.json();
+
+        if (!poc6Response.ok || data.success === false) {
+          throw new Error(
+            data.error ||
+              data.message ||
+              `POC6 batch ${batchNumber} failed with status ${poc6Response.status}.`
+          );
+        }
+
+        if (Array.isArray(data.results)) {
+          combinedResults.push(...data.results);
+        }
+
+        analysedTotal += data.emails_analysed ?? batch.length;
+        highRiskTotal += data.summary?.high_risk ?? 0;
+        mediumRiskTotal += data.summary?.medium_risk ?? 0;
+        lowRiskTotal += data.summary?.low_risk ?? 0;
       }
 
-      const results = Array.isArray(data.results) ? data.results : [];
-
-      setFloodingThreats(mapPOC6Results(results));
-      setEmailsAnalysed(data.emails_analysed ?? emailsForPOC6.length);
-      setHighRisk(data.summary?.high_risk ?? 0);
-      setMediumRisk(data.summary?.medium_risk ?? 0);
-      setLowRisk(data.summary?.low_risk ?? 0);
+      setFloodingThreats(mapPOC6Results(combinedResults));
+      setEmailsAnalysed(analysedTotal);
+      setHighRisk(highRiskTotal);
+      setMediumRisk(mediumRiskTotal);
+      setLowRisk(lowRiskTotal);
 
       setScanMessage(
-        `POC6 completed successfully. ${
-          data.emails_analysed ?? emailsForPOC6.length
-        } emails analysed.`
-      );
-    } catch (error) {
+        `POC6 completed successfully. ${analysedTotal} emails analysed across ${totalBatches} batch(es).`
+      );    } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unknown POC6 error.";
 
@@ -460,15 +607,42 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
 
   const filteredThreats = threats.filter((threat) => {
     const matchesFilter = filter === "ALL" || threat.type === filter;
-    const text = searchText.toLowerCase();
 
-    const matchesSearch =
-      threat.sender.toLowerCase().includes(text) ||
-      threat.subject.toLowerCase().includes(text) ||
-      threat.type.toLowerCase().includes(text) ||
-      threat.category.toLowerCase().includes(text);
+    const matchesRiskLevel =
+      selectedRiskLevel === null ||
+      (
+        threat.type === "FLOODING" &&
+        String(threat.riskLevel || "").trim().toUpperCase() === selectedRiskLevel
+      );
 
-    return matchesFilter && matchesSearch;
+    const text = searchText.trim().toLowerCase();
+
+    return (
+      matchesFilter &&
+      matchesRiskLevel &&
+      (
+        threat.sender.toLowerCase().includes(text) ||
+        threat.subject.toLowerCase().includes(text) ||
+        threat.type.toLowerCase().includes(text) ||
+        threat.category.toLowerCase().includes(text)
+      )
+    );
+  });
+
+  const riskOrder: Record<string, number> = {
+    HIGH: 0,
+    MEDIUM: 1,
+    LOW: 2,
+  };
+
+  const queueDisplayThreats = [...filteredThreats].sort((a, b) => {
+    if (a.type === "FLOODING" && b.type === "FLOODING") {
+      return (riskOrder[a.riskLevel || ""] ?? 3) -
+             (riskOrder[b.riskLevel || ""] ?? 3);
+    }
+    if (a.type === "FLOODING") return -1;
+    if (b.type === "FLOODING") return 1;
+    return 0;
   });
 
   const getThreatColor = (type: Threat["type"]) => {
@@ -881,7 +1055,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Activity size={17} />
-            <strong>POC6 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Email Flooding Detection</strong>
+            <strong>POC6 ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Email Flooding Detection</strong>
           </div>
           <p style={{ margin: "6px 0 0" }}>{scanError || scanMessage}</p>
           <p style={{ margin: "4px 0 0" }}>
@@ -990,7 +1164,11 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
           >
             <div
               className="sp-risk-high"
-              style={{ background: "#fff0f0", borderRadius: 10, padding: 14 }}
+              role="button"
+              tabIndex={0}
+              onClick={() => { setFilter("FLOODING"); setSelectedRiskLevel("HIGH"); } }
+              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setFilter("FLOODING"); setSelectedRiskLevel("HIGH"); } } }
+              style={{ cursor: "pointer", background: "#fff0f0", borderRadius: 10, padding: 14 }}
             >
               <div style={{ fontSize: 12, color: "#b4232d" }}>High risk</div>
               <strong style={{ fontSize: 25, color: "#b4232d" }}>
@@ -1000,7 +1178,11 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
 
             <div
               className="sp-risk-medium"
-              style={{ background: "#fff6e8", borderRadius: 10, padding: 14 }}
+              role="button"
+              tabIndex={0}
+              onClick={() => { setFilter("FLOODING"); setSelectedRiskLevel("MEDIUM"); } }
+              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setFilter("FLOODING"); setSelectedRiskLevel("MEDIUM"); } } }
+              style={{ cursor: "pointer", background: "#fff6e8", borderRadius: 10, padding: 14 }}
             >
               <div style={{ fontSize: 12, color: "#a66b1b" }}>
                 Medium risk
@@ -1012,7 +1194,11 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
 
             <div
               className="sp-risk-low"
-              style={{ background: "#effaf4", borderRadius: 10, padding: 14 }}
+              role="button"
+              tabIndex={0}
+              onClick={() => { setFilter("FLOODING"); setSelectedRiskLevel("LOW"); } }
+              onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setFilter("FLOODING"); setSelectedRiskLevel("LOW"); } } }
+              style={{ cursor: "pointer", background: "#effaf4", borderRadius: 10, padding: 14 }}
             >
               <div style={{ fontSize: 12, color: "#23834e" }}>Low risk</div>
               <strong style={{ fontSize: 25, color: "#23834e" }}>
@@ -1033,7 +1219,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
           }}
         >
           <h2 style={{ fontSize: 17, margin: "0 0 6px" }}>
-            Email Flooding ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Risk Level Chart
+            Email Flooding ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â Risk Level Chart
           </h2>
 
           <p
@@ -1269,12 +1455,13 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                 className="sp-filter-select"
                 aria-label="Filter threats"
                 value={filter}
-                onChange={(event) =>
+                onChange={(event) => {
                   setFilter(
                     event.target.value as
                       | "ALL" | "PHISHING" | "REVIEW" | "SPAM" | "FLOODING"
-                  )
-                }
+                  );
+                  setSelectedRiskLevel(null);
+                }}
                 style={{
                   border: "1px solid #e5e8f0",
                   borderRadius: 9,
@@ -1304,9 +1491,30 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
               No matching threats found.
             </div>
           ) : (
-            filteredThreats.map((threat) => (
+            queueDisplayThreats.map((threat, index) => (
+              <div key={threat.id}>
+                {threat.type === "FLOODING" &&
+                  (
+                    index === 0 ||
+                    queueDisplayThreats[index - 1]?.type !== "FLOODING" ||
+                    queueDisplayThreats[index - 1]?.riskLevel !== threat.riskLevel
+                  ) && (
+                    <div style={{
+                      padding: "13px 22px",
+                      background: "#f7f8fc",
+                      borderBottom: "1px solid #edf0f5",
+                      fontSize: 12,
+                      fontWeight: 800,
+                      letterSpacing: "0.7px",
+                      color:
+                        threat.riskLevel === "HIGH" ? "#b42318" :
+                        threat.riskLevel === "MEDIUM" ? "#a15c00" :
+                        "#187443"
+                    }}>
+                      {threat.riskLevel} RISK EMAILS
+                    </div>
+                  )}
               <div
-                key={threat.id}
                 className="sp-threat-row"
                 style={{
                   padding: "19px 22px",
@@ -1403,6 +1611,25 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                         </span>
                       )}
 
+                      {threat.type === "FLOODING" && threat.riskLevel && (
+                        <span
+                          style={{
+                            fontSize: 10,
+                            fontWeight: 700,
+                            padding: "4px 8px",
+                            borderRadius: 5,
+                            background:
+                              threat.riskLevel === "HIGH" ? "#fee4e2" :
+                              threat.riskLevel === "MEDIUM" ? "#fff1d6" : "#dcfce7",
+                            color:
+                              threat.riskLevel === "HIGH" ? "#b42318" :
+                              threat.riskLevel === "MEDIUM" ? "#a15c00" : "#187443",
+                          }}
+                        >
+                          {threat.riskLevel} RISK
+                        </span>
+                      )}
+
                       {threat.riskScore !== undefined && (
                         <span
                           className="sp-risk-score-tag"
@@ -1435,7 +1662,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                     >
                       {threat.category}
                       {threat.timestamp
-                        ? ` ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¢ ${new Date(threat.timestamp).toLocaleString()}`
+                        ? ` ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ ${new Date(threat.timestamp).toLocaleString()}`
                         : ""}
                     </span>
                   </div>
@@ -1485,6 +1712,7 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
                       Feedback
                     </button>
                   )}
+              </div>
               </div>
             ))
           )}
@@ -1842,4 +2070,3 @@ export default function SpamPhishing(_props: SpamPhishingProps) {
     </div>
   );
 }
-

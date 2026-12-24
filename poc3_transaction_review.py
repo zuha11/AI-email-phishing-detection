@@ -1,4 +1,4 @@
-﻿
+
 import re
 from urllib.parse import urlparse
 
@@ -61,6 +61,8 @@ def review_transaction_email(
         sender_match.group(1) if sender_match else ""
     )
 
+    link_domain_mismatch = False
+
     for url in urls:
         candidate = (
             url
@@ -83,6 +85,7 @@ def review_transaction_email(
                 and host != sender_domain
                 and not host.endswith("." + sender_domain)
             ):
+                link_domain_mismatch = True
                 reasons.append(
                     "Link domain differs from the sender domain."
                 )
@@ -103,8 +106,24 @@ def review_transaction_email(
         "cvv", "click here",
     )
 
-    urgency_detected = any(
-        term in text for term in urgency_terms
+    credential_request_patterns = (
+        r"\b(?:share|send|provide|submit|enter|tell us|reply with)\b.{0,60}\b(?:otp|one time password|password|pin|cvv)\b",
+        r"\b(?:otp|one time password|password|pin|cvv)\b.{0,60}\b(?:share|send|provide|submit|enter|reply)\b",
+    )
+
+    explicit_credential_request = any(
+        re.search(pattern, text, flags=re.IGNORECASE)
+        for pattern in credential_request_patterns
+    )
+
+    other_urgency_terms = (
+        "urgent", "immediately", "verify now",
+        "account blocked", "suspended", "click here",
+    )
+
+    urgency_detected = (
+        explicit_credential_request
+        or any(term in text for term in other_urgency_terms)
     )
 
     if urgency_detected:
@@ -203,6 +222,8 @@ def review_transaction_email(
     review_required = bool(
         (model_positive and reasons)
         or sign_in_review
+        or explicit_credential_request
+        or (financial_context and link_domain_mismatch)
     )
 
     return {

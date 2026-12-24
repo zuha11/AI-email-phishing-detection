@@ -10,6 +10,7 @@ import {
 
 type EmailDetectionProps = {
   onOpenLogin?: () => void;
+  onScanComplete?: (email: EmailItem, result: ScanResult) => void;
 };
 
 type EmailItem = {
@@ -27,6 +28,8 @@ type ScanResult = {
   prediction: number;
   label: string;
   confidence: number | null;
+  reviewRequired: boolean;
+  reviewReasons: string[];
   message?: string;
 };
 
@@ -38,7 +41,7 @@ const SAMPLE_EMAIL: EmailItem = {
   id: "sample-email",
   sender: "SBI Net Banking",
   address: "noreply@sbi-secure-alerts.xyz",
-  subject: "URGENT: Your account has been suspended — Verify immediately",
+  subject: "URGENT: Your account has been suspended ├óΓé¼ΓÇ¥ Verify immediately",
   body: `Dear Customer,
 
 We have detected suspicious activity on your SBI account. Your account has been temporarily suspended for security reasons.
@@ -195,6 +198,13 @@ function getPrediction(payload: any): ScanResult | null {
         prediction,
         label,
         confidence,
+        reviewRequired: item.review_required === true,
+        reviewReasons: Array.isArray(item.review_reasons)
+          ? item.review_reasons.filter(
+              (reason: unknown): reason is string =>
+                typeof reason === "string"
+            )
+          : [],
         message:
           typeof item.message === "string"
             ? item.message
@@ -206,7 +216,7 @@ function getPrediction(payload: any): ScanResult | null {
   return null;
 }
 
-function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
+function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
   const [emails, setEmails] = useState<EmailItem[]>([]);
   const [selectedEmailId, setSelectedEmailId] =
     useState(SAMPLE_EMAIL.id);
@@ -235,6 +245,7 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
 
       try {
         const response = await fetch(EMAILS_URL, {
+          credentials: "include",
           headers: { Accept: "application/json" },
           cache: "no-store",
         });
@@ -291,6 +302,43 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
     setScanResult(null);
 
     try {
+      let scanBody = selectedEmail.body;
+      let scanSubject = selectedEmail.subject;
+      let scanSender = selectedEmail.address || selectedEmail.sender;
+
+      // Retrieve the complete Gmail message before classification.
+      if (selectedEmail.id !== "sample-email") {
+        const bodyResponse = await fetch(
+          `${EMAILS_URL}/${encodeURIComponent(selectedEmail.id)}`,
+          {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            credentials: "include",
+          }
+        );
+
+        const bodyPayload: any = await bodyResponse.json().catch(() => ({}));
+
+        if (!bodyResponse.ok || bodyPayload?.success === false) {
+          throw new Error(
+            bodyPayload?.error ||
+              bodyPayload?.message ||
+              `Could not retrieve complete email (HTTP ${bodyResponse.status}).`
+          );
+        }
+
+        const fullEmail = bodyPayload?.email ?? bodyPayload?.data?.email;
+
+        scanBody = String(
+          fullEmail?.bodyText ?? fullEmail?.body_text ?? ""
+        ).trim();
+
+        if (!scanBody) {
+          throw new Error(
+            "Complete email body unavailable. Preview was not used for classification."
+          );
+        }
+      }
       const response = await fetch(SCAN_URL, {
         method: "POST",
         headers: {
@@ -298,11 +346,9 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
           Accept: "application/json",
         },
         body: JSON.stringify({
-          subject: selectedEmail.subject,
-          sender: [selectedEmail.sender, selectedEmail.address]
-            .filter(Boolean)
-            .join(" "),
-          body: selectedEmail.body,
+          subject: scanSubject,
+          sender: scanSender,
+          body: scanBody,
         }),
       });
 
@@ -319,7 +365,6 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
       }
 
       const result = getPrediction(payload);
-
       if (!result) {
         console.error("Unrecognized POC 3 response:", payload);
         throw new Error(
@@ -334,6 +379,10 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
       }
 
       setScanResult(result);
+      onScanComplete?.(
+        { ...selectedEmail, body: scanBody },
+        result
+      );
     } catch (error) {
       console.error("POC 3 phishing scan failed:", error);
 
@@ -363,6 +412,8 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
       window.location.href = "/?page=Login";
     }
   };
+
+  const isReview = scanResult?.reviewRequired === true;
 
   const isPhishing =
     scanResult?.prediction === 1 ||
@@ -701,6 +752,11 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
           background: #f0fdf4;
         }
 
+        .detection-result.review {
+          border-color: #d97706;
+          background: #fffbeb;
+        }
+
         .detection-result h2 {
           margin: 0 0 14px;
           font-size: 25px;
@@ -892,6 +948,11 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
           border-color: #28764b;
         }
 
+        [data-theme="dark"] .detection-result.review {
+          background: #382b18;
+          border-color: #b7791f;
+        }
+
         @media (min-width: 1500px) {
           .detection-page { padding-left: 42px; padding-right: 42px; }
           .detection-card { padding: 42px 48px; }
@@ -960,7 +1021,7 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
             >
               {emails.map((email) => (
                 <option key={email.id} value={email.id}>
-                  {email.subject} — {email.address || email.sender}
+                  {email.subject} ├óΓé¼ΓÇ¥ {email.address || email.sender}
                 </option>
               ))}
             </select>
@@ -969,7 +1030,7 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
 
         {emailLoading && (
           <p className="detection-status info" role="status">
-            Connecting to POC 1 and loading your Gmail emails…
+            Connecting to POC 1 and loading your Gmail emails├óΓé¼┬ª
           </p>
         )}
 
@@ -981,7 +1042,7 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
 
         {scanLoading && (
           <p className="detection-loading" role="status">
-            PhishShield AI is analyzing the selected email…
+            PhishShield AI is analyzing the selected email├óΓé¼┬ª
           </p>
         )}
 
@@ -1090,7 +1151,7 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
                 aria-busy={scanLoading}
               >
                 {scanLoading
-                  ? "Scanning…"
+                  ? "Scanning├óΓé¼┬ª"
                   : "Scan Email Manually"}
               </button>
 
@@ -1114,7 +1175,7 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
                   aria-busy={scanLoading}
                 >
                   <ShieldCheck size={18} />
-                  {scanLoading ? "Checking…" : "Check Email"}
+                  {scanLoading ? "Checking├óΓé¼┬ª" : "Check Email"}
                   <LinkIcon size={15} />
                 </button>
               </div>
@@ -1125,18 +1186,32 @@ function EmailDetection({ onOpenLogin }: EmailDetectionProps) {
         {scanResult && (
           <section
             className={`detection-result ${
-              isPhishing ? "phishing" : "legitimate"
+              isReview
+                ? "review"
+                : isPhishing
+                  ? "phishing"
+                  : "legitimate"
             }`}
             role="status"
             aria-live="polite"
           >
-            <h2>{scanResult.label}</h2>
+            <h2>{isReview ? "Needs Review" : scanResult.label}</h2>
 
             <p>
-              {isPhishing
-                ? "The POC 3 model classified this email as potentially phishing. Verify the sender independently before interacting with the email."
-                : "The POC 3 model classified this email as legitimate. This prediction does not guarantee the email is safe."}
+              {isReview
+                ? "The email requires additional review. The underlying ML prediction is preserved, but the result should not be treated as a confirmed classification."
+                : isPhishing
+                  ? "The POC 3 model classified this email as potentially phishing. Verify the sender independently before interacting with the email."
+                  : "The POC 3 model classified this email as legitimate. This prediction does not guarantee the email is safe."}
             </p>
+
+            {isReview && scanResult.reviewReasons.length > 0 && (
+              <ul>
+                {scanResult.reviewReasons.map((reason, index) => (
+                  <li key={index}>{reason}</li>
+                ))}
+              </ul>
+            )}
 
             {typeof scanResult.confidence === "number" && (
               <p>

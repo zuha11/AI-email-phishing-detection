@@ -8,11 +8,10 @@ import logging
 import threading
 import time
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parseaddr
-from html import unescape
 from email.message import EmailMessage
+from html import unescape
 
 from dotenv import load_dotenv
 from flask import jsonify, redirect, request
@@ -33,7 +32,6 @@ from googleapiclient.errors import HttpError
 logger = logging.getLogger("SmartMail.GmailOAuth")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
 TOKEN_DB = os.path.join(BASE_DIR, "gmail_oauth_tokens.sqlite3")
@@ -52,24 +50,26 @@ GOOGLE_TOKEN_ENCRYPTION_KEY = os.getenv(
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.modify",
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/userinfo.email",
     "https://www.googleapis.com/auth/userinfo.profile",
     "openid",
 ]
 
-ALLOWED_FRONTEND_ORIGINS = {
+DEFAULT_FRONTEND_URL = os.getenv(
+    "FRONTEND_URL",
     "https://localhost:5173",
-    "https://localhost:5175",
-}
-
-DEFAULT_FRONTEND_URL = "https://localhost:5173"
+).strip()
 
 GMAIL_INBOX_CACHE_TTL_SECONDS = 60 * 60
+GMAIL_QUOTA_COOLDOWN_SECONDS = 300
 
-GMAIL_METADATA_FETCH_WORKERS = 3
+# Fetch only a small number of new metadata records per refresh.
+GMAIL_METADATA_FETCH_LIMIT = 25
 
-GMAIL_QUOTA_COOLDOWN_SECONDS = 60
+# Keep the frontend batch limit compatible with the existing API.
+GMAIL_BODY_BATCH_MAX = 200
 
 _GMAIL_FETCH_LOCKS = {}
 _GMAIL_FETCH_LOCKS_GUARD = threading.Lock()
@@ -77,7 +77,7 @@ _GMAIL_QUOTA_COOLDOWNS = {}
 
 
 # ============================================================
-# PER-USER FETCH LOCKS AND COOLDOWN
+# PER-USER LOCKS AND QUOTA COOLDOWN
 # ============================================================
 
 def _get_gmail_fetch_lock(user_id):
@@ -137,7 +137,6 @@ def _connect_db():
 
 def init_gmail_oauth_db():
     with _connect_db() as connection:
-
         connection.execute("""
             CREATE TABLE IF NOT EXISTS gmail_oauth_tokens (
                 user_id TEXT PRIMARY KEY,
@@ -167,13 +166,31 @@ def init_gmail_oauth_db():
         """)
 
         connection.execute("""
-            CREATE INDEX IF NOT EXISTS
-            idx_gmail_inbox_cache_user
+            CREATE INDEX IF NOT EXISTS idx_gmail_inbox_cache_user
             ON gmail_inbox_metadata_cache(user_id)
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS gmail_email_body_cache (
+                user_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                email_json TEXT NOT NULL,
+                fetched_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, message_id)
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_gmail_body_cache_user
+            ON gmail_email_body_cache(user_id)
         """)
 
         connection.commit()
 
+
+# ============================================================
+# CREDENTIAL STORAGE
+# ============================================================
 
 def _save_credentials(user_id, gmail_address, credentials):
     if not user_id:
@@ -267,7 +284,7 @@ def _delete_credentials(user_id):
 
 
 # ============================================================
-# INBOX CACHE HELPERS
+# INBOX METADATA CACHE
 # ============================================================
 
 def _load_inbox_cache(user_id):
@@ -286,9 +303,7 @@ def _load_inbox_cache(user_id):
             fetched_at = datetime.fromisoformat(row["fetched_at"])
 
             if fetched_at.tzinfo is None:
-                fetched_at = fetched_at.replace(
-                    tzinfo=timezone.utc
-                )
+                fetched_at = fetched_at.replace(tzinfo=timezone.utc)
 
             cached[row["message_id"]] = {
                 "email": email_data,
@@ -297,8 +312,7 @@ def _load_inbox_cache(user_id):
 
         except (ValueError, TypeError, json.JSONDecodeError):
             logger.warning(
-                "Ignoring invalid Gmail cache entry for user %s, message %s.",
-                user_id,
+                "Ignoring invalid inbox cache entry for message %s.",
                 row["message_id"],
             )
 
@@ -306,31 +320,24 @@ def _load_inbox_cache(user_id):
 
 
 def _save_inbox_cache_item(user_id, message_id, email_data):
-    fetched_at = datetime.now(timezone.utc)
+    fetched_at = datetime.now(timezone.utc).isoformat()
 
     with _connect_db() as connection:
         connection.execute("""
-            INSERT INTO gmail_inbox_metadata_cache (
-                user_id,
-                message_id,
-                email_json,
-                fetched_at
-            )
+            INSERT INTO gmail_inbox_metadata_cache
+                (user_id, message_id, email_json, fetched_at)
             VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, message_id)
-            DO UPDATE SET
+            ON CONFLICT(user_id, message_id) DO UPDATE SET
                 email_json = excluded.email_json,
                 fetched_at = excluded.fetched_at
         """, (
             str(user_id),
             str(message_id),
             json.dumps(email_data),
-            fetched_at.isoformat(),
+            fetched_at,
         ))
 
         connection.commit()
-
-    return fetched_at
 
 
 def _save_inbox_cache_items(user_id, email_items):
@@ -351,15 +358,10 @@ def _save_inbox_cache_items(user_id, email_items):
 
     with _connect_db() as connection:
         connection.executemany("""
-            INSERT INTO gmail_inbox_metadata_cache (
-                user_id,
-                message_id,
-                email_json,
-                fetched_at
-            )
+            INSERT INTO gmail_inbox_metadata_cache
+                (user_id, message_id, email_json, fetched_at)
             VALUES (?, ?, ?, ?)
-            ON CONFLICT(user_id, message_id)
-            DO UPDATE SET
+            ON CONFLICT(user_id, message_id) DO UPDATE SET
                 email_json = excluded.email_json,
                 fetched_at = excluded.fetched_at
         """, rows)
@@ -368,24 +370,14 @@ def _save_inbox_cache_items(user_id, email_items):
 
 
 def _delete_old_inbox_cache_items(user_id, current_message_ids):
-    """
-    Delete obsolete cache entries in batches to avoid SQLite's
-    maximum SQL parameter limit.
-    """
-
-    current_message_ids = [
-        str(message_id)
-        for message_id in current_message_ids
-    ]
+    ids = [str(item) for item in current_message_ids]
 
     with _connect_db() as connection:
-
-        if not current_message_ids:
+        if not ids:
             connection.execute("""
                 DELETE FROM gmail_inbox_metadata_cache
                 WHERE user_id = ?
             """, (str(user_id),))
-
         else:
             connection.execute("""
                 CREATE TEMP TABLE IF NOT EXISTS current_gmail_ids (
@@ -393,14 +385,12 @@ def _delete_old_inbox_cache_items(user_id, current_message_ids):
                 )
             """)
 
-            connection.execute(
-                "DELETE FROM current_gmail_ids"
-            )
+            connection.execute("DELETE FROM current_gmail_ids")
 
-            connection.executemany(
-                "INSERT OR IGNORE INTO current_gmail_ids (message_id) VALUES (?)",
-                [(message_id,) for message_id in current_message_ids],
-            )
+            connection.executemany("""
+                INSERT OR IGNORE INTO current_gmail_ids (message_id)
+                VALUES (?)
+            """, [(item,) for item in ids])
 
             connection.execute("""
                 DELETE FROM gmail_inbox_metadata_cache
@@ -413,13 +403,98 @@ def _delete_old_inbox_cache_items(user_id, current_message_ids):
         connection.commit()
 
 
-def _is_gmail_quota_error(exc):
-    status = getattr(
-        getattr(exc, "resp", None),
-        "status",
-        None,
+# ============================================================
+# ENCRYPTED BODY CACHE
+# ============================================================
+
+def _has_email_body(email_data):
+    if not isinstance(email_data, dict):
+        return False
+
+    return bool(
+        str(email_data.get("bodyText") or "").strip()
+        or str(email_data.get("bodyHtml") or "").strip()
     )
 
+
+def _load_email_body_cache(user_id, email_ids):
+    if not email_ids:
+        return {}
+
+    placeholders = ",".join("?" for _ in email_ids)
+
+    with _connect_db() as connection:
+        rows = connection.execute(
+            f"""
+            SELECT message_id, email_json
+            FROM gmail_email_body_cache
+            WHERE user_id = ?
+            AND message_id IN ({placeholders})
+            """,
+            [str(user_id), *[str(item) for item in email_ids]],
+        ).fetchall()
+
+    cached = {}
+    cipher = _get_fernet()
+
+    for row in rows:
+        try:
+            decrypted = cipher.decrypt(
+                row["email_json"].encode("utf-8")
+            ).decode("utf-8")
+
+            email_data = json.loads(decrypted)
+
+            # Do not use cached empty-body records.
+            if _has_email_body(email_data):
+                cached[row["message_id"]] = email_data
+
+        except (InvalidToken, ValueError, TypeError, json.JSONDecodeError):
+            logger.warning(
+                "Ignoring invalid body cache entry for message %s.",
+                row["message_id"],
+            )
+
+    return cached
+
+
+def _save_email_body_cache_item(user_id, message_id, email_data):
+    # Never cache an unavailable or empty message body.
+    if not _has_email_body(email_data):
+        return False
+
+    encrypted = _get_fernet().encrypt(
+        json.dumps(email_data).encode("utf-8")
+    ).decode("utf-8")
+
+    fetched_at = datetime.now(timezone.utc).isoformat()
+
+    with _connect_db() as connection:
+        connection.execute("""
+            INSERT INTO gmail_email_body_cache
+                (user_id, message_id, email_json, fetched_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id, message_id) DO UPDATE SET
+                email_json = excluded.email_json,
+                fetched_at = excluded.fetched_at
+        """, (
+            str(user_id),
+            str(message_id),
+            encrypted,
+            fetched_at,
+        ))
+
+        connection.commit()
+
+    return True
+
+
+# ============================================================
+# GMAIL ERROR HELPERS
+# ============================================================
+
+def _is_gmail_quota_error(exc):
+    status = getattr(getattr(exc, "resp", None), "status", None)
     error_text = str(exc).lower()
 
     if status == 429:
@@ -430,30 +505,19 @@ def _is_gmail_quota_error(exc):
         "userratelimitexceeded",
         "quotaexceeded",
         "dailylimitexceeded",
+        "rate limit",
+        "quota",
     )):
         return True
 
-    return False
-
-
-def _cached_emails_in_order(message_ids, cached):
-    results = []
-
-    for message_id in message_ids:
-        item = cached.get(str(message_id))
-
-        if item:
-            results.append(item["email"])
-
-    return results
+    return any(reason in error_text for reason in (
+        "ratelimitexceeded",
+        "userratelimitexceeded",
+        "quotaexceeded",
+    ))
 
 
 def _cached_emails_recent_first(cached):
-    """
-    Return cached messages newest first when Gmail cannot
-    currently provide the inbox message list.
-    """
-
     items = list(cached.values())
 
     items.sort(
@@ -464,21 +528,18 @@ def _cached_emails_recent_first(cached):
         reverse=True,
     )
 
-    return [
-        item["email"]
-        for item in items
-    ]
+    return [item["email"] for item in items]
 
 
 # ============================================================
-# PKCE VERIFIER STORAGE
+# PKCE STORAGE
 # ============================================================
 
 def _save_pkce_verifier(state, user_id, verifier):
     if not state or not user_id or not verifier:
         raise ValueError("Missing OAuth PKCE information.")
 
-    encrypted_verifier = _get_fernet().encrypt(
+    encrypted = _get_fernet().encrypt(
         verifier.encode("utf-8")
     ).decode("utf-8")
 
@@ -490,7 +551,7 @@ def _save_pkce_verifier(state, user_id, verifier):
         """, (
             state,
             str(user_id),
-            encrypted_verifier,
+            encrypted,
             datetime.now(timezone.utc).isoformat(),
         ))
 
@@ -573,14 +634,11 @@ def _create_google_flow(state=None, code_verifier=None):
     )
 
     flow.redirect_uri = GOOGLE_REDIRECT_URI
-
     return flow
 
 
 def _frontend_redirect(message):
-    return redirect(
-        DEFAULT_FRONTEND_URL + "/?gmail=" + message
-    )
+    return redirect(DEFAULT_FRONTEND_URL + "/?gmail=" + message)
 
 
 # ============================================================
@@ -600,7 +658,6 @@ def get_gmail_service(user_id):
             credentials=credentials,
             cache_discovery=False,
         )
-
     except Exception:
         logger.exception("Could not create Gmail service.")
         return None
@@ -630,6 +687,9 @@ def get_gmail_status(user_id):
 def disconnect_gmail(user_id):
     _delete_credentials(user_id)
 
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        _GMAIL_QUOTA_COOLDOWNS.pop(str(user_id), None)
+
     return {"success": True}
 
 
@@ -645,7 +705,6 @@ def _decode_base64(data):
         return base64.urlsafe_b64decode(
             data + "=" * (-len(data) % 4)
         ).decode("utf-8", errors="replace")
-
     except Exception:
         return ""
 
@@ -663,7 +722,7 @@ def _extract_message_parts(payload):
     html_parts = []
 
     def walk(part):
-        mime_type = part.get("mimeType", "")
+        mime_type = part.get("mimeType", "").lower()
         body_data = (part.get("body") or {}).get("data")
 
         if body_data:
@@ -671,7 +730,6 @@ def _extract_message_parts(payload):
 
             if mime_type == "text/plain":
                 text_parts.append(decoded)
-
             elif mime_type == "text/html":
                 html_parts.append(decoded)
 
@@ -684,7 +742,11 @@ def _extract_message_parts(payload):
     body_text = "\n".join(text_parts)
 
     if not body_text and body_html:
-        body_text = re.sub(r"<[^>]+>", " ", body_html)
+        body_text = re.sub(
+            r"<[^>]+>",
+            " ",
+            body_html,
+        )
         body_text = unescape(body_text)
         body_text = re.sub(r"\s+", " ", body_text).strip()
 
@@ -732,9 +794,18 @@ def _format_email(message, include_body=False):
 
     if include_body:
         body_text, body_html = _extract_message_parts(payload)
-
         result["bodyText"] = body_text
         result["bodyHtml"] = body_html
+
+        allowed_headers = {"list-id", "list-unsubscribe", "precedence", "feedback-id", "x-campaign", "x-campaign-id", "x-mailchimp-id", "x-mailgun-tag", "x-sg-id", "x-ses-message-tags"}
+        selected_headers = {}
+        for header in headers or []:
+            name = str(header.get("name") or "").strip().casefold()
+            if name in allowed_headers or name.startswith(("x-campaign-", "x-mc-", "x-mailchimp-", "x-mailgun-")):
+                value = str(header.get("value") or "").strip()
+                if value:
+                    selected_headers[name] = value[:2048]
+        result["headers"] = selected_headers
 
     return result
 
@@ -745,30 +816,19 @@ def _format_email(message, include_body=False):
 
 def _fetch_read_unread_emails_for_user_locked(user_id):
     user_id = str(user_id)
-
-    # Load cache before making Gmail requests.
     cached = _load_inbox_cache(user_id)
 
-    # If cooldown is active, use the saved cache.
     if _gmail_quota_cooldown_active(user_id):
         logger.warning(
-            "Gmail quota cooldown active for user %s. "
-            "Returning cached inbox metadata.",
+            "Gmail cooldown active for user %s. Returning cached inbox.",
             user_id,
         )
-
         return _cached_emails_recent_first(cached)
 
     service = get_gmail_service(user_id)
 
     if not service:
         if cached:
-            logger.warning(
-                "Gmail service unavailable for user %s. "
-                "Returning cached inbox.",
-                user_id,
-            )
-
             return _cached_emails_recent_first(cached)
 
         raise RuntimeError(
@@ -778,10 +838,6 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
 
     inbox_ids = []
     page_token = None
-
-    # --------------------------------------------------------
-    # STEP 1: Retrieve Gmail inbox message IDs.
-    # --------------------------------------------------------
 
     try:
         while True:
@@ -806,200 +862,94 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
     except HttpError as exc:
         if _is_gmail_quota_error(exc):
             _set_gmail_quota_cooldown(user_id)
-
-            logger.warning(
-                "Gmail quota reached while listing inbox for user %s. "
-                "Returning cached inbox.",
-                user_id,
-            )
-
             return _cached_emails_recent_first(cached)
 
         if cached:
             logger.exception(
-                "Gmail inbox listing failed for user %s. "
-                "Returning cached inbox.",
-                user_id,
+                "Inbox listing failed; returning cached inbox."
             )
-
             return _cached_emails_recent_first(cached)
 
         raise
 
-    # --------------------------------------------------------
-    # STEP 2: Remove obsolete cache entries.
-    # --------------------------------------------------------
-
     _delete_old_inbox_cache_items(user_id, inbox_ids)
 
-    # --------------------------------------------------------
-    # STEP 3: Reuse fresh cached metadata.
-    # --------------------------------------------------------
-
     now = datetime.now(timezone.utc)
-
     emails_by_id = {}
-    ids_to_fetch = []
+    stale_ids = []
 
     for message_id in inbox_ids:
         message_id = str(message_id)
         cached_item = cached.get(message_id)
 
         if cached_item:
-            age_seconds = (
-                now - cached_item["fetched_at"]
-            ).total_seconds()
+            age = (now - cached_item["fetched_at"]).total_seconds()
 
-            if age_seconds < GMAIL_INBOX_CACHE_TTL_SECONDS:
+            if age < GMAIL_INBOX_CACHE_TTL_SECONDS:
                 emails_by_id[message_id] = cached_item["email"]
                 continue
 
-        ids_to_fetch.append(message_id)
+        stale_ids.append(message_id)
+
+    # Only fetch a limited number of missing/stale metadata records
+    # per refresh. Gmail returns message IDs newest first.
+    ids_to_fetch = stale_ids[:GMAIL_METADATA_FETCH_LIMIT]
 
     logger.info(
-        "Gmail inbox user %s: %s total, %s cached, %s requiring metadata fetch.",
+        "Inbox user %s: %s total IDs, %s fresh cached, "
+        "%s stale, fetching %s this refresh.",
         user_id,
         len(inbox_ids),
         len(emails_by_id),
+        len(stale_ids),
         len(ids_to_fetch),
     )
 
-    # --------------------------------------------------------
-    # STEP 4: Fetch missing or expired metadata.
-    # --------------------------------------------------------
-
-    fetched_items = []
-    failed_ids = []
-    quota_exceeded = False
-
-    worker_local = threading.local()
-
-    def fetch_one_metadata(message_id):
-        worker_service = getattr(
-            worker_local,
-            "gmail_service",
-            None,
-        )
-
-        if worker_service is None:
-            worker_service = get_gmail_service(user_id)
-
-            if not worker_service:
-                raise RuntimeError(
-                    "Could not create Gmail service for metadata retrieval."
-                )
-
-            worker_local.gmail_service = worker_service
-
-        message = worker_service.users().messages().get(
-            userId="me",
-            id=message_id,
-            format="metadata",
-            metadataHeaders=["From", "Subject", "Date"],
-        ).execute()
-
-        return message_id, _format_email(message)
-
-    if ids_to_fetch:
-
-        executor = ThreadPoolExecutor(
-            max_workers=GMAIL_METADATA_FETCH_WORKERS
-        )
-
-        future_to_id = {
-            executor.submit(fetch_one_metadata, message_id): message_id
-            for message_id in ids_to_fetch
-        }
-
+    for message_id in ids_to_fetch:
         try:
-            for future in as_completed(future_to_id):
+            message = service.users().messages().get(
+                userId="me",
+                id=message_id,
+                format="metadata",
+                metadataHeaders=["From", "Subject", "Date"],
+            ).execute()
 
-                message_id = future_to_id[future]
+            email_data = _format_email(message)
 
-                try:
-                    fetched_id, email_data = future.result()
-
-                    emails_by_id[str(fetched_id)] = email_data
-
-                    fetched_items.append(
-                        (str(fetched_id), email_data)
-                    )
-
-                except HttpError as exc:
-
-                    if _is_gmail_quota_error(exc):
-                        quota_exceeded = True
-
-                        logger.warning(
-                            "Gmail API quota reached for user %s. "
-                            "Stopping additional metadata requests.",
-                            user_id,
-                        )
-
-                        for pending_future in future_to_id:
-                            if not pending_future.done():
-                                pending_future.cancel()
-
-                        break
-
-                    logger.exception(
-                        "Could not retrieve Gmail metadata for message %s.",
-                        message_id,
-                    )
-
-                    failed_ids.append(str(message_id))
-
-                except Exception:
-                    logger.exception(
-                        "Unexpected metadata error for message %s.",
-                        message_id,
-                    )
-
-                    failed_ids.append(str(message_id))
-
-        finally:
-            executor.shutdown(
-                wait=True,
-                cancel_futures=True,
+            emails_by_id[message_id] = email_data
+            _save_inbox_cache_item(
+                user_id,
+                message_id,
+                email_data,
             )
 
-    # --------------------------------------------------------
-    # STEP 5: Save successful metadata immediately.
-    # --------------------------------------------------------
+        except HttpError as exc:
+            if _is_gmail_quota_error(exc):
+                logger.warning(
+                    "Gmail quota reached for user %s. "
+                    "Stopping metadata retrieval.",
+                    user_id,
+                )
+                _set_gmail_quota_cooldown(user_id)
+                break
 
-    if fetched_items:
-        _save_inbox_cache_items(
-            user_id,
-            fetched_items,
-        )
+            logger.exception(
+                "Metadata fetch failed for message %s.",
+                message_id,
+            )
 
-        logger.info(
-            "Saved %s new Gmail metadata records for user %s.",
-            len(fetched_items),
-            user_id,
-        )
+        except Exception:
+            logger.exception(
+                "Unexpected metadata error for message %s.",
+                message_id,
+            )
 
-    # --------------------------------------------------------
-    # STEP 6: Preserve stale cached metadata when refresh fails.
-    # --------------------------------------------------------
-
-    for message_id in ids_to_fetch:
+    # Include all older cached records even when they were not refreshed.
+    for message_id in inbox_ids:
         message_id = str(message_id)
 
-        if message_id in emails_by_id:
-            continue
-
-        cached_item = cached.get(message_id)
-
-        if cached_item:
-            emails_by_id[message_id] = cached_item["email"]
-
-    if quota_exceeded:
-        _set_gmail_quota_cooldown(user_id)
-
-    # --------------------------------------------------------
-    # STEP 7: Return available emails in Gmail inbox order.
-    # --------------------------------------------------------
+        if message_id not in emails_by_id and message_id in cached:
+            emails_by_id[message_id] = cached[message_id]["email"]
 
     ordered_emails = [
         emails_by_id[str(message_id)]
@@ -1007,26 +957,13 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
         if str(message_id) in emails_by_id
     ]
 
-    missing_count = len(inbox_ids) - len(ordered_emails)
-
-    if missing_count:
-        logger.warning(
-            "Gmail inbox partially loaded for user %s. "
-            "%s of %s messages are not yet available.",
-            user_id,
-            missing_count,
-            len(inbox_ids),
-        )
-
     logger.info(
-        "Gmail inbox returned for user %s: %s available out of %s messages.",
-        user_id,
+        "Returning %s of %s inbox messages for user %s.",
         len(ordered_emails),
         len(inbox_ids),
+        user_id,
     )
 
-    # Do not raise an error merely because some metadata requests
-    # were rate-limited. Return the available cached and new records.
     return ordered_emails
 
 
@@ -1040,25 +977,16 @@ def fetch_read_unread_emails_for_user(user_id):
 
     user_id = str(user_id).strip()
 
-    fetch_lock = _get_gmail_fetch_lock(user_id)
-
-    with fetch_lock:
+    with _get_gmail_fetch_lock(user_id):
         try:
             return _fetch_read_unread_emails_for_user_locked(user_id)
 
         except HttpError as exc:
             if _is_gmail_quota_error(exc):
                 _set_gmail_quota_cooldown(user_id)
-
                 cached = _load_inbox_cache(user_id)
 
                 if cached:
-                    logger.warning(
-                        "Returning cached Gmail inbox after quota error "
-                        "for user %s.",
-                        user_id,
-                    )
-
                     return _cached_emails_recent_first(cached)
 
             raise
@@ -1069,18 +997,57 @@ def fetch_read_unread_emails_for_user(user_id):
 # ============================================================
 
 def fetch_email_content_for_user(user_id, email_id):
+    if not user_id:
+        raise ValueError("A valid application user ID is required.")
+
+    if not email_id:
+        raise ValueError("A valid Gmail message ID is required.")
+
+    user_id = str(user_id).strip()
+    email_id = str(email_id).strip()
+
+    cached = _load_email_body_cache(user_id, [email_id])
+
+    if email_id in cached:
+        return cached[email_id]
+
+    if _gmail_quota_cooldown_active(user_id):
+        raise RuntimeError(
+            "Gmail quota cooldown is active. This email body "
+            "has not been cached yet."
+        )
+
     service = get_gmail_service(user_id)
 
     if not service:
         raise RuntimeError("Gmail is not connected.")
 
-    message = service.users().messages().get(
-        userId="me",
-        id=str(email_id),
-        format="full",
-    ).execute()
+    try:
+        message = service.users().messages().get(
+            userId="me",
+            id=email_id,
+            format="full",
+        ).execute()
 
-    return _format_email(message, include_body=True)
+        formatted = _format_email(message, include_body=True)
+
+        if not _has_email_body(formatted):
+            raise RuntimeError(
+                "Gmail returned no readable body for this email."
+            )
+
+        _save_email_body_cache_item(
+            user_id,
+            email_id,
+            formatted,
+        )
+
+        return formatted
+
+    except HttpError as exc:
+        if _is_gmail_quota_error(exc):
+            _set_gmail_quota_cooldown(user_id)
+        raise
 
 
 # ============================================================
@@ -1088,31 +1055,115 @@ def fetch_email_content_for_user(user_id, email_id):
 # ============================================================
 
 def fetch_email_bodies_for_user(user_id, email_ids):
+    if user_id is None or str(user_id).strip() == "":
+        raise ValueError("A valid application user ID is required.")
+
+    user_id = str(user_id).strip()
+
+    if not isinstance(email_ids, (list, tuple)):
+        raise ValueError("Email IDs must be provided as a list.")
+
+    cleaned_ids = list(dict.fromkeys(
+        str(email_id).strip()
+        for email_id in email_ids
+        if email_id is not None and str(email_id).strip()
+    ))
+
+    if not cleaned_ids:
+        return {}
+
+    if len(cleaned_ids) > GMAIL_BODY_BATCH_MAX:
+        raise ValueError(
+            f"Too many email IDs. Maximum is {GMAIL_BODY_BATCH_MAX}."
+        )
+
+    # Return cached bodies first, including during quota cooldown.
+    results = _load_email_body_cache(user_id, cleaned_ids)
+
+    missing_ids = [
+        email_id
+        for email_id in cleaned_ids
+        if email_id not in results
+    ]
+
+    if not missing_ids:
+        return results
+
+    if _gmail_quota_cooldown_active(user_id):
+        logger.warning(
+            "Body fetch cooldown for user %s. "
+            "%s cached bodies returned; %s remain unavailable.",
+            user_id,
+            len(results),
+            len(missing_ids),
+        )
+        return results
+
     service = get_gmail_service(user_id)
 
     if not service:
+        if results:
+            return results
         raise RuntimeError("Gmail is not connected.")
 
-    results = {}
-
-    for email_id in email_ids or []:
+    # Sequential requests avoid the previous burst of Gmail API calls.
+    for email_id in missing_ids:
         try:
             message = service.users().messages().get(
                 userId="me",
-                id=str(email_id),
+                id=email_id,
                 format="full",
             ).execute()
 
-            results[str(email_id)] = _format_email(
+            formatted = _format_email(
                 message,
                 include_body=True,
             )
 
-        except HttpError:
+            # Do not return or cache a message without readable content.
+            if not _has_email_body(formatted):
+                logger.warning(
+                    "Message %s returned no readable body.",
+                    email_id,
+                )
+                continue
+
+            results[email_id] = formatted
+
+            _save_email_body_cache_item(
+                user_id,
+                email_id,
+                formatted,
+            )
+
+        except HttpError as exc:
+            if _is_gmail_quota_error(exc):
+                logger.warning(
+                    "Gmail quota reached for user %s. "
+                    "Stopping body retrieval after %s successful results.",
+                    user_id,
+                    len(results),
+                )
+                _set_gmail_quota_cooldown(user_id)
+                break
+
             logger.exception(
-                "Could not retrieve body for message %s",
+                "Could not retrieve body for message %s.",
                 email_id,
             )
+
+        except Exception:
+            logger.exception(
+                "Unexpected body retrieval error for message %s.",
+                email_id,
+            )
+
+    logger.info(
+        "Body fetch user %s: %s usable bodies from %s requested IDs.",
+        user_id,
+        len(results),
+        len(cleaned_ids),
+    )
 
     return results
 
@@ -1129,6 +1180,12 @@ def send_gmail_message_for_user(
     cc=None,
     bcc=None,
 ):
+    if not user_id:
+        raise ValueError("A valid application user ID is required.")
+
+    if not to:
+        raise ValueError("A recipient email address is required.")
+
     service = get_gmail_service(user_id)
 
     if not service:
@@ -1136,7 +1193,7 @@ def send_gmail_message_for_user(
 
     message = EmailMessage()
     message["To"] = to
-    message["Subject"] = subject
+    message["Subject"] = subject or ""
 
     if cc:
         message["Cc"] = cc
@@ -1201,12 +1258,12 @@ def register_gmail_oauth_routes(app, get_user_id):
 
             return redirect(authorization_url)
 
-        except Exception as exc:
+        except Exception:
             logger.exception("Could not start Gmail OAuth.")
 
             return jsonify({
                 "success": False,
-                "error": str(exc),
+                "error": "Could not start Gmail connection.",
             }), 500
 
     @app.route("/api/gmail/oauth/callback", methods=["GET"])
@@ -1235,17 +1292,15 @@ def register_gmail_oauth_routes(app, get_user_id):
                 logger.warning(
                     "Gmail OAuth callback user did not match session."
                 )
-
                 return _frontend_redirect("error")
 
             validated_state = state
 
             if request.args.get("error"):
                 logger.warning(
-                    "Google OAuth returned: %s",
+                    "Google OAuth returned an error: %s",
                     request.args.get("error"),
                 )
-
                 return _frontend_redirect("error")
 
             code_verifier = _load_pkce_verifier(
@@ -1256,7 +1311,7 @@ def register_gmail_oauth_routes(app, get_user_id):
             if not code_verifier:
                 raise RuntimeError(
                     "The Gmail OAuth PKCE verifier is missing or expired. "
-                    "Please start the Gmail connection again."
+                    "Please start the connection again."
                 )
 
             flow = _create_google_flow(
@@ -1295,7 +1350,7 @@ def register_gmail_oauth_routes(app, get_user_id):
             )
 
             logger.info(
-                "Gmail connected successfully for application user %s.",
+                "Gmail connected for application user %s.",
                 user_id,
             )
 
@@ -1316,7 +1371,6 @@ def register_gmail_oauth_routes(app, get_user_id):
                         validated_state,
                         user_id,
                     )
-
                 except Exception:
                     logger.exception(
                         "Could not clean up Gmail OAuth PKCE verifier."
@@ -1362,4 +1416,66 @@ def register_gmail_oauth_routes(app, get_user_id):
             return jsonify({
                 "success": False,
                 "error": "Could not disconnect Gmail.",
+            }), 500
+
+    @app.route("/api/gmail/labels/restore-preview", methods=["GET"])
+    def gmail_restore_labels_preview():
+        user_id = get_user_id()
+
+        if not user_id:
+            return jsonify({"error": "Please log in first."}), 401
+
+        keep_phishing_ids = {
+            "1a28f1d4a5f84209",
+            "1a23248d42204bb7",
+            "1a1d84ad615e9e41",
+            "1a18d813bfa4daa7",
+            "1a1d847d585cf8ab",
+            "1a18dafb60773a1a",
+            "1a18d7fa0087f8b5",
+            "1a168ed682d6eeab",
+            "1a15e3c07f1d547c",
+            "1a15ca1fe4bda76b",
+        }
+
+        try:
+            service = get_gmail_service(user_id)
+
+            if not service:
+                return jsonify({"error": "Gmail is not connected."}), 401
+
+            inbox_ids = set()
+            page_token = None
+
+            while True:
+                result = service.users().messages().list(
+                    userId="me",
+                    labelIds=["INBOX"],
+                    maxResults=500,
+                    pageToken=page_token,
+                ).execute()
+
+                for message in result.get("messages", []):
+                    inbox_ids.add(message["id"])
+
+                page_token = result.get("nextPageToken")
+                if not page_token:
+                    break
+
+            missing_ids = sorted(keep_phishing_ids - inbox_ids)
+
+            return jsonify({
+                "preview_only": True,
+                "gmail_inbox_total": len(inbox_ids),
+                "phishing_count": len(keep_phishing_ids & inbox_ids),
+                "safe_count": len(inbox_ids - keep_phishing_ids),
+                "missing_phishing_ids": missing_ids,
+                "all_selected_emails_found": not missing_ids,
+                "labels_changed": False,
+            })
+
+        except Exception:
+            logger.exception("Gmail label preview failed.")
+            return jsonify({
+                "error": "Could not preview Gmail labels."
             }), 500

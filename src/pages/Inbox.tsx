@@ -34,6 +34,7 @@ export type InboxEmail = {
   time: string;
   status: SecurityStatus;
   phishingStatus?: "Phishing" | "Legitimate" | "Review" | "Unclassified";
+  reviewRequired?: boolean;
   body?: string;
   unread?: boolean;
 };
@@ -653,7 +654,7 @@ export default function Inbox({
           <span>{`Gmail connection error: ${error}`}</span>
         ) : (
           <span>
-            Connected to Gmail — showing shared emails and saved classifications.
+            Connected to Gmail ΓÇö showing shared emails and saved classifications.
           </span>
         )}
       </div>
@@ -687,7 +688,7 @@ export default function Inbox({
             >
               <SlidersHorizontal size={16} />
               Filter
-              <span>⌄</span>
+              <span>Γîä</span>
             </button>
 
             {filterOpen && (
@@ -742,7 +743,7 @@ export default function Inbox({
                     folder === "Bin" ? "Bin is empty" :
                     folder === "Starred" ? "No starred emails" :
                     emailFilter === "Spam" ? "No spam emails found" :
-                    
+
                     emailFilter === "Unclassified" ? "No unclassified emails" :
                     "No emails found"}
                 </h2>
@@ -788,7 +789,7 @@ export default function Inbox({
 
               <div className="inbox-message">
                 <strong>{email.subject}</strong>
-                <span> — {email.preview}</span>
+                <span> ΓÇö {email.preview}</span>
               </div>
 
               {folder === "Drafts" ? (
@@ -798,11 +799,30 @@ export default function Inbox({
                 </span>
               ) : (
                 <>
-                  <span className={`inbox-status ${email.status.toLowerCase()}`}>
-                    {email.status === "Safe" ? <ShieldCheck size={12} /> :
-                      
-                      email.status === "Spam" ? <AlertTriangle size={12} /> : null}
-                    {email.status}
+                  <span className={`inbox-status ${
+                    String(email.phishingStatus ?? "").toLowerCase() === "phishing"
+                      ? "phishing"
+                      : email.reviewRequired === true ||
+                          String(email.phishingStatus ?? "").toLowerCase() === "review"
+                        ? "review"
+                        : email.status.toLowerCase()
+                  }`}>
+                    {String(email.phishingStatus ?? "").toLowerCase() === "phishing" ? (
+                      <AlertTriangle size={12} />
+                    ) : email.reviewRequired === true ||
+                        String(email.phishingStatus ?? "").toLowerCase() === "review" ? (
+                      <AlertTriangle size={12} />
+                    ) : email.status === "Safe" ? (
+                      <ShieldCheck size={12} />
+                    ) : email.status === "Spam" ? (
+                      <AlertTriangle size={12} />
+                    ) : null}
+                    {String(email.phishingStatus ?? "").toLowerCase() === "phishing"
+                      ? "Phishing"
+                      : email.reviewRequired === true ||
+                          String(email.phishingStatus ?? "").toLowerCase() === "review"
+                        ? "Review"
+                        : email.status}
                   </span>
 
                   <span className="inbox-status">
@@ -863,16 +883,3 @@ export default function Inbox({
     </section>
   );
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

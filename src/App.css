@@ -1,4 +1,4 @@
-﻿
+
 /* =========================================
    GLOBAL
    ========================================= */
@@ -1221,6 +1221,11 @@
   background: #ffebeb;
 }
 
+.inbox-status.review {
+  color: #a66b15;
+  background: #fff5df;
+}
+
 .inbox-time {
   width: 62px;
   flex: 0 0 62px;
@@ -1899,6 +1904,12 @@ html[data-theme="dark"] .inbox-list {
   background: #11111b !important;
   color: #eeeaf7 !important;
   border-color: #343143 !important;
+}
+
+html[data-theme="dark"] .inbox-page .inbox-status.review {
+  color: #fcd34d !important;
+  background-color: #49330d !important;
+  border: 1px solid #a66b15 !important;
 }
 
 html[data-theme="dark"] .inbox-email,

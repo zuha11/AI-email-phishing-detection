@@ -268,9 +268,12 @@ function Settings({
   isDarkMode,
   onToggleDarkMode,
 }: SettingsProps) {
-  const [name, setName] = useState("Maryam Arif");
-  const [email, setEmail] = useState("maryam@example.com");
-  const [role] = useState("Admin");
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [accountStatus, setAccountStatus] = useState("");
+  const [profileLoading, setProfileLoading] = useState(true);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const role = "Not available";
 
   // Load saved preferences when Settings mounts.
   const [preferences, setPreferences] = useState<SettingsPreferences>(
@@ -337,6 +340,44 @@ function Settings({
       return updated;
     });
   };
+
+  // -------------------------------------------------------
+  // LOAD AUTHENTICATED USER PROFILE
+  // -------------------------------------------------------
+
+  useEffect(() => {
+    let active = true;
+
+    const loadProfile = async () => {
+      try {
+        const data = await authRequest("/api/auth/me");
+        const user = data.user;
+
+        if (!active) return;
+
+        setName(user?.name || "");
+        setEmail(user?.email || "");
+        setAccountStatus(user?.status || "Unknown");
+      } catch (error) {
+        if (active) {
+          showNotice(
+            error instanceof Error
+              ? `Could not load profile: ${error.message}`
+              : "Could not load your account profile.",
+            "error"
+          );
+        }
+      } finally {
+        if (active) setProfileLoading(false);
+      }
+    };
+
+    void loadProfile();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // -------------------------------------------------------
   // LOAD TWO-FACTOR AUTHENTICATION STATUS
@@ -466,18 +507,46 @@ function Settings({
   // SAVE PROFILE
   // -------------------------------------------------------
 
-  const handleSaveProfile = (event: FormEvent<HTMLFormElement>) => {
+  const handleSaveProfile = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
 
-    if (!name.trim() || !email.trim()) {
-      showNotice("Please enter your name and email address.", "error");
+    const trimmedName = name.trim();
+
+    if (!trimmedName) {
+      showNotice("Please enter your full name.", "error");
       return;
     }
 
-    showNotice(
-      "Profile details updated for this session. Persistent profile saving is not connected yet.",
-      "success"
-    );
+    if (profileSaving || profileLoading) return;
+
+    setProfileSaving(true);
+
+    try {
+      const data = await authRequest(
+        "/api/auth/profile",
+        "PUT",
+        { name: trimmedName }
+      );
+
+      if (data.user) {
+        setName(data.user.name || trimmedName);
+        setEmail(data.user.email || email);
+        setAccountStatus(data.user.status || accountStatus);
+      } else {
+        setName(trimmedName);
+      }
+
+      showNotice("Profile updated successfully.", "success");
+    } catch (error) {
+      showNotice(
+        error instanceof Error
+          ? error.message
+          : "Unable to save profile changes.",
+        "error"
+      );
+    } finally {
+      setProfileSaving(false);
+    }
   };
 
   // -------------------------------------------------------
@@ -1254,9 +1323,8 @@ function Settings({
               <input
                 type="email"
                 value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                placeholder="Enter your email"
-                required
+                readOnly
+                placeholder="Loading account email..."
               />
             </label>
 
@@ -1267,14 +1335,21 @@ function Settings({
 
             <label className="settings-label">
               Account status
-              <input value="Active" readOnly />
+              <input
+                value={profileLoading ? "Loading..." : accountStatus}
+                readOnly
+              />
             </label>
           </div>
 
           <div className="settings-actions">
-            <button className="settings-primary-btn" type="submit">
+            <button
+              className="settings-primary-btn"
+              type="submit"
+              disabled={profileLoading || profileSaving}
+            >
               <Save size={16} />
-              Save Profile
+              {profileSaving ? "Saving..." : "Save Profile"}
             </button>
           </div>
         </form>
@@ -1521,7 +1596,7 @@ function Settings({
           <div className="settings-session-copy">
             <strong>{name || "SmartMail user"}</strong>
             <p>
-              {email || "No email address entered"} Ã‚Â· {role}
+              {email || "No email address entered"} Ãƒâ€šÃ‚Â· {role}
             </p>
           </div>
 
@@ -1656,4 +1731,3 @@ function Settings({
 }
 
 export default Settings;
-

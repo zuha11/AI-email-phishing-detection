@@ -1,1467 +1,2605 @@
-﻿
-import os
-import re
-import json
-import uuid
-import sqlite3
-import logging
-import smtplib
-import hashlib
+import "./App.css";
+import { useEffect, useRef, useState } from "react";
+import type { KeyboardEvent } from "react";
 
-from datetime import datetime, timezone
-from email.message import EmailMessage
-from email.utils import parseaddr
+import {
+  LayoutDashboard,
+  Inbox as InboxIcon,
+  ShieldCheck,
+  Languages,
+  FolderOpen,
+  ShieldAlert,
+  Settings,
+  Bell,
+  Mail,
+  Ban,
+  AlertTriangle,
+  ChevronRight,
+  Activity,
+  Loader2,
+  RefreshCw,
+  ArrowLeft,
+  ClipboardCheck,
+} from "lucide-react";
 
-from dotenv import load_dotenv
-import joblib
-import numpy as np
-from scipy.sparse import hstack
-from flask import Flask, jsonify, request
-from flask_cors import CORS
+import Inbox from "./pages/Inbox";
+import EmailDetection from "./pages/EmailDetection";
+import Categories from "./pages/Categories";
+import SpamPhishing from "./pages/SpamPhishing";
+import SettingsPage from "./pages/Settings";
+import LoginApp from "./pages/loginApp";
 
-from poc1_email_status import (
-    fetch_read_unread_emails,
-    fetch_email_content,
-    fetch_email_bodies_by_uid,
-)
-from email_flooding_poc import analyze_email_flooding
-from poc3_transaction_review import review_transaction_email
-from backend.security_analysis import analyze_email as analyze_poc3_email
-from auth_api import init_auth, get_current_user
+type DashboardView =
+  | "Dashboard"
+  | "Notifications"
+  | "Profile"
+  | "Total Emails"
+  | "Safe Emails"
+  | "Spam Emails"
+  | "Phishing Emails";
 
-from gmail_oauth import (
-    register_gmail_oauth_routes,
-    fetch_read_unread_emails_for_user,
-    fetch_email_content_for_user,
-    fetch_email_bodies_for_user,
-    get_gmail_status,
-)
+type EmailStatus = "Safe" | "Spam" | "Unclassified";
+type PhishingStatus = "Phishing" | "Legitimate" | "Review" | "Unclassified";
 
-from src.pages.poc2_selected_model import (
-    POC2ModelError,
-    load_selected_model,
-    predict_poc2_email,
-    unavailable_poc2_result,
-)
+export type SharedInboxEmail = {
+  id: string;
+  sender: string;
+  address: string;
+  subject: string;
+  preview: string;
+  time: string;
+  status: EmailStatus;
+  phishingStatus?: PhishingStatus;
+  body?: string;
+  unread?: boolean;
+};
 
+type SelectedEmail = SharedInboxEmail;
 
-# ---------------------------------------------------------
-# APP CONFIGURATION
-# ---------------------------------------------------------
+type AuthenticatedUser = {
+  id: string;
+  name: string;
+  email: string;
+  role: string;
+};
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-load_dotenv(os.path.join(BASE_DIR, ".env"))
+const API_BASE = "https://127.0.0.1:5000";
+const EMAIL_CACHE_VERSION = "9";
 
-app = Flask(__name__)
+const getEmailCacheKey = (userId: string) =>
+  `smartmail_classified_emails_v9_user_${userId}`;
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("SmartMail")
+const getScanCacheKey = (userId: string) =>
+  `smartmail_scan_results_user_${userId}`;
 
+const getVersionKey = (userId: string) =>
+  `smartmail_classification_version_user_${userId}`;
 
-ALLOWED_FRONTEND_ORIGINS = [
-    "https://localhost:5173",
-    "https://127.0.0.1:5173",
-    "https://localhost:5174",
-    "https://127.0.0.1:5174",
-    "https://localhost:5175",
-    "https://127.0.0.1:5175",
-]
+const LEGACY_CACHE_KEYS = [
+  "smartmail_classified_emails_v2",
+  "smartmail_classified_emails_v3",
+  "smartmail_classified_emails_v4",
+  "smartmail_classified_emails_v6",
+  "smartmail_classified_emails_v7",
+  "smartmail_classified_emails_v8",
+  "smartmail_scan_results",
+];
 
-CORS(
-    app,
-    supports_credentials=True,
-    origins=ALLOWED_FRONTEND_ORIGINS,
-    allow_headers=["Content-Type", "Authorization"],
-    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-)
+function readCachedEmails(userId: string): SelectedEmail[] {
+  try {
+    const saved = localStorage.getItem(getEmailCacheKey(userId));
+    if (!saved) return [];
 
-@app.after_request
-def add_cors_headers(response):
-    origin = request.headers.get("Origin")
-    if origin in ALLOWED_FRONTEND_ORIGINS:
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-        response.headers["Vary"] = "Origin"
-    return response
+    const parsed = JSON.parse(saved);
+    if (!Array.isArray(parsed)) return [];
 
-# Initialize authentication routes.
-init_auth(app)
+    return parsed.map((email: any) => ({
+      id: String(email.id ?? ""),
+      sender: email.sender ?? "Unknown Sender",
+      address: email.address ?? "",
+      subject: email.subject ?? "(No subject)",
+      preview: String(email.preview ?? "").slice(0, 200),
+      time: email.time ?? "",
+      unread: Boolean(email.unread),
+      status: email.status ?? "Unclassified",
+      phishingStatus: email.phishingStatus ?? "Unclassified",
+    }));
+  } catch (error) {
+    console.error("Could not read this user's email cache:", error);
+    return [];
+  }
+}
 
+function saveCachedEmails(userId: string, emails: SelectedEmail[]) {
+  try {
+    const classifiedOnly = emails
+      .filter(
+        (email) =>
+          email.status !== "Unclassified" ||
+          email.phishingStatus !== "Unclassified"
+      )
+      .map((email) => ({
+        id: email.id,
+        sender: email.sender,
+        address: email.address,
+        subject: email.subject,
+        preview: String(email.preview ?? "").slice(0, 160),
+        time: email.time,
+        unread: Boolean(email.unread),
+        status: email.status,
+        phishingStatus: email.phishingStatus ?? "Unclassified",
+      }));
 
-# ---------------------------------------------------------
-# MODEL PATHS
-# ---------------------------------------------------------
+    localStorage.setItem(
+      getEmailCacheKey(userId),
+      JSON.stringify(classifiedOnly)
+    );
 
-PHISHING_MODEL_PATH = os.path.join(
-    BASE_DIR, "src", "pages", "phishing_detector.pkl"
-)
+    localStorage.setItem(getVersionKey(userId), EMAIL_CACHE_VERSION);
 
-CATEGORIZATION_MODEL_PATH = os.path.join(
-    BASE_DIR, "src", "pages", "email_categorization_model.pkl"
-)
+    window.dispatchEvent(
+      new Event("smartmail-classifications-updated")
+    );
+  } catch (error) {
+    console.error(
+      "Could not save this user's classification results:",
+      error
+    );
+  }
+}
 
-phishing_bundle = None
-categorization_bundle = None
+// Extract actual email text from backend response objects.
+function extractEmailBody(value: unknown): string {
+  if (typeof value === "string") return value.trim();
+  if (!value || typeof value !== "object") return "";
 
+  const body = value as Record<string, unknown>;
 
-# ---------------------------------------------------------
-# POC4 SQLITE CACHE CONFIGURATION
-# ---------------------------------------------------------
+  const textValue =
+    body.bodyText ??
+    body.body ??
+    body.text ??
+    body.plainText ??
+    body.content ??
+    "";
 
-POC4_CACHE_DB = os.path.join(
-    BASE_DIR, "poc4_category_cache.sqlite3"
-)
+  if (typeof textValue === "string" && textValue.trim()) {
+    return textValue.trim();
+  }
 
-POC4_CACHE_VERSION = "1"
+  const htmlValue =
+    body.bodyHtml ??
+    body.html ??
+    body.htmlBody ??
+    "";
 
+  if (typeof htmlValue !== "string" || !htmlValue.trim()) {
+    return "";
+  }
 
-def poc4_cache_connection():
-    conn = sqlite3.connect(POC4_CACHE_DB, timeout=30)
-    conn.row_factory = sqlite3.Row
+  return htmlValue
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|li|h[1-6])>/gi, "\n")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#(\d+);/g, (_match, code) =>
+      String.fromCharCode(Number(code))
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
+// Five demonstration emails for the Review page.
+const REVIEW_SAMPLE_EMAILS: SelectedEmail[] = [
+  {
+    id: "review-sample-1",
+    sender: "Security Notification",
+    address: "security-alert@example.test",
+    subject: "Unusual sign-in activity",
+    preview: "We noticed a sign-in attempt that may need your attention.",
+    time: "Sample email",
+    status: "Unclassified",
+    phishingStatus: "Review",
+    body:
+      "This is a demonstration email about unusual sign-in activity. " +
+      "It is included to show how an email requiring manual review appears in PhishSense. " +
+      "This is not a real security notification.",
+  },
+  {
+    id: "review-sample-2",
+    sender: "Billing Department",
+    address: "billing@example.test",
+    subject: "Invoice payment confirmation",
+    preview: "Please review the details of this sample invoice notification.",
+    time: "Sample email",
+    status: "Unclassified",
+    phishingStatus: "Review",
+    body:
+      "This is a sample invoice notification for demonstration purposes. " +
+      "Check the sender and the message details before deciding whether an email is legitimate.",
+  },
+  {
+    id: "review-sample-3",
+    sender: "Account Support",
+    address: "support@example.test",
+    subject: "Account verification required",
+    preview: "This sample message asks the recipient to verify account information.",
+    time: "Sample email",
+    status: "Unclassified",
+    phishingStatus: "Review",
+    body:
+      "This demonstration message represents an account verification email. " +
+      "It is provided as an example of a message that may need manual inspection. " +
+      "It is not connected to a real account.",
+  },
+  {
+    id: "review-sample-4",
+    sender: "Delivery Updates",
+    address: "shipping@example.test",
+    subject: "Delivery status update",
+    preview: "A sample delivery update is waiting for your attention.",
+    time: "Sample email",
+    status: "Unclassified",
+    phishingStatus: "Review",
+    body:
+      "This is a demonstration delivery update. " +
+      "The example can be used to show how PhishSense displays messages that require review.",
+  },
+  {
+    id: "review-sample-5",
+    sender: "Document Sharing",
+    address: "documents@example.test",
+    subject: "Shared document notification",
+    preview: "Someone has shared a document with you in this sample message.",
+    time: "Sample email",
+    status: "Unclassified",
+    phishingStatus: "Review",
+    body:
+      "This is a sample shared-document notification. " +
+      "It demonstrates a message that should be checked manually before trusting its contents.",
+  },
+];
 
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS poc4_category_cache (
-            user_id TEXT NOT NULL,
-            email_id TEXT NOT NULL,
-            content_hash TEXT NOT NULL,
-            prediction_json TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (user_id, email_id)
+function App() {
+  const [page, setPage] = useState("Login");
+  const [previousPage, setPreviousPage] = useState("Dashboard");
+
+  const [isDarkMode, setIsDarkMode] = useState(() => {
+    try {
+      return localStorage.getItem("smartmail_theme") === "dark";
+    } catch {
+      return false;
+    }
+  });
+
+  const [dashboardView, setDashboardView] =
+    useState<DashboardView>("Dashboard");
+
+  const [selectedRecentEmail, setSelectedRecentEmail] =
+    useState<SelectedEmail | null>(null);
+
+  const [gmailEmails, setGmailEmails] = useState<SelectedEmail[]>([]);
+  const [classifiedEmails, setClassifiedEmails] =
+    useState<SelectedEmail[]>([]);
+
+  const [currentUser, setCurrentUser] =
+    useState<AuthenticatedUser | null>(null);
+
+  const [showAccountMenu, setShowAccountMenu] = useState(false);
+  const [isLoadingEmails, setIsLoadingEmails] = useState(false);
+  const [emailError, setEmailError] = useState("");
+  const [hasLoadedEmails, setHasLoadedEmails] = useState(false);
+
+  const [isLoadingNotifications, setIsLoadingNotifications] =
+    useState(false);
+  const [notificationError, setNotificationError] = useState("");
+
+  const activeUserIdRef = useRef<string | null>(null);
+
+  const classificationPromiseRef = useRef<{
+    userId: string;
+    promise: Promise<SelectedEmail[]>;
+  } | null>(null);
+
+  const getAuthenticatedUser =
+    async (): Promise<AuthenticatedUser> => {
+      const response = await fetch(`${API_BASE}/api/auth/me`, {
+        method: "GET",
+        credentials: "include",
+        headers: { Accept: "application/json" },
+      });
+
+      if (!response.ok) {
+        throw new Error(
+          `Could not identify the logged-in user. Server returned ${response.status}.`
+        );
+      }
+
+      const data = await response.json();
+      const user = data?.user ?? data?.data?.user ?? data?.data ?? data;
+
+      const rawId =
+        user?.user_id ?? user?.id ?? data?.user_id ?? data?.id;
+
+      if (
+        rawId === undefined ||
+        rawId === null ||
+        String(rawId).trim() === ""
+      ) {
+        throw new Error(
+          "The authentication response did not contain a user ID."
+        );
+      }
+
+      const firstName = String(
+        user?.first_name ?? user?.firstName ?? ""
+      ).trim();
+
+      const lastName = String(
+        user?.last_name ?? user?.lastName ?? ""
+      ).trim();
+
+      const fullName =
+        user?.full_name ??
+        user?.fullName ??
+        user?.name ??
+        user?.username ??
+        [firstName, lastName].filter(Boolean).join(" ");
+
+      const email = String(
+        user?.email ?? user?.email_address ?? data?.email ?? ""
+      ).trim();
+
+      return {
+        id: String(rawId),
+        name: String(fullName ?? "").trim() || email || "User",
+        email,
+        role: String(user?.role ?? "User"),
+      };
+    };
+
+  const activateUser = (user: AuthenticatedUser) => {
+    const previousUserId = activeUserIdRef.current;
+    const accountChanged = previousUserId !== user.id;
+
+    activeUserIdRef.current = user.id;
+    setCurrentUser(user);
+
+    if (!accountChanged) return;
+
+    setGmailEmails([]);
+    setSelectedRecentEmail(null);
+    setClassifiedEmails([]);
+    setHasLoadedEmails(false);
+    setEmailError("");
+    setNotificationError("");
+    setShowAccountMenu(false);
+
+    classificationPromiseRef.current = null;
+
+    const userCache = readCachedEmails(user.id);
+    setClassifiedEmails(userCache);
+    setHasLoadedEmails(userCache.length > 0);
+
+    console.info(
+      `Activated account ${user.id}. Loaded ${userCache.length} cached classifications.`
+    );
+  };
+
+  const clearActiveUser = () => {
+    activeUserIdRef.current = null;
+    classificationPromiseRef.current = null;
+
+    setCurrentUser(null);
+    setGmailEmails([]);
+    setClassifiedEmails([]);
+    setSelectedRecentEmail(null);
+    setHasLoadedEmails(false);
+
+    setIsLoadingEmails(false);
+    setIsLoadingNotifications(false);
+
+    setEmailError("");
+    setNotificationError("");
+    setShowAccountMenu(false);
+
+    setDashboardView("Dashboard");
+    setPreviousPage("Dashboard");
+  };
+
+  const signOutToLogin = () => {
+    clearActiveUser();
+    setPage("Login");
+  };
+
+  useEffect(() => {
+    const theme = isDarkMode ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", theme);
+
+    try {
+      localStorage.setItem("smartmail_theme", theme);
+    } catch (error) {
+      console.error("Could not save theme preference:", error);
+    }
+  }, [isDarkMode]);
+
+  const fetchGmailEmails = async (
+    userId: string
+  ): Promise<SelectedEmail[]> => {
+    const response = await fetch(`${API_BASE}/api/poc1/emails`, {
+      method: "GET",
+      credentials: "include",
+    });
+
+    if (!response.ok) {
+      throw new Error(
+        `Gmail request failed. Server returned ${response.status}.`
+      );
+    }
+
+    const data = await response.json();
+
+    if (!Array.isArray(data.emails)) {
+      throw new Error("Gmail returned an invalid email response.");
+    }
+
+    const emails: SelectedEmail[] = data.emails.map(
+      (email: any, index: number) => ({
+        id: String(email.id ?? email.email_id ?? index),
+        sender: email.sender ?? email.sender_name ?? "Unknown Sender",
+        address: email.address ?? "",
+        subject: email.subject ?? "(No subject)",
+        preview: email.preview ?? "",
+        time: email.time ?? "",
+        unread:
+          email.unread === true ||
+          String(email.read_status ?? "").toLowerCase() === "unread" ||
+          String(email.readStatus ?? "").toLowerCase() === "unread",
+        status: "Unclassified",
+        phishingStatus: "Unclassified",
+      })
+    );
+
+    if (activeUserIdRef.current === userId) {
+      setGmailEmails(emails);
+    }
+
+    return emails;
+  };
+
+  const fetchEmailDetails = async (
+    email: SelectedEmail,
+    userId: string
+  ): Promise<SelectedEmail> => {
+    if (activeUserIdRef.current !== userId) {
+      throw new Error("The active account changed. Please try again.");
+    }
+
+    const response = await fetch(
+      `${API_BASE}/api/poc1/emails/${encodeURIComponent(email.id)}`,
+      {
+        method: "GET",
+        credentials: "include",
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error("Could not load email details.");
+    }
+
+    const data = await response.json();
+
+    if (activeUserIdRef.current !== userId) {
+      throw new Error("The active account changed. Please try again.");
+    }
+
+    const details = data.email ?? data;
+
+    return {
+      ...email,
+      preview: details.preview ?? email.preview,
+      body:
+        details.bodyText ??
+        details.body ??
+        details.text ??
+        details.bodyHtml ??
+        email.preview,
+    };
+  };
+
+  // POC2 and POC3 remain independent.
+  // Their endpoints and decision mappings are preserved.
+  const classifyEmail = async (
+    email: SelectedEmail,
+    bodyText: string,
+    userId: string
+  ): Promise<SelectedEmail> => {
+    const fullEmail: SelectedEmail = {
+      ...email,
+      body: bodyText,
+    };
+
+    if (activeUserIdRef.current !== userId) return fullEmail;
+
+    if (!bodyText.trim() && !fullEmail.subject.trim()) {
+      return fullEmail;
+    }
+
+    const payload = {
+      subject: fullEmail.subject,
+      sender: fullEmail.address || fullEmail.sender,
+      receiver: "",
+      body: bodyText,
+    };
+
+    const requestDetection = async (endpoint: string) => {
+      if (activeUserIdRef.current !== userId) {
+        throw new Error("Account changed during classification.");
+      }
+
+      const response = await fetch(`${API_BASE}${endpoint}`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (activeUserIdRef.current !== userId) {
+        throw new Error("Account changed during classification.");
+      }
+
+      if (!response.ok) {
+        throw new Error(`${endpoint} returned HTTP ${response.status}.`);
+      }
+
+      const result = await response.json();
+
+      if (result?.success === false) {
+        throw new Error(
+          `${endpoint} returned an unsuccessful result: ${
+            result?.message ?? result?.error ?? "Unknown error"
+          }`
+        );
+      }
+
+      return result;
+    };
+
+    const [poc2Outcome, poc3Outcome] = await Promise.allSettled([
+      requestDetection("/api/poc2/detect"),
+      requestDetection("/api/poc3/detect"),
+    ]);
+
+    if (activeUserIdRef.current !== userId) return fullEmail;
+
+    // POC2: Spam / Ham.
+    let status: EmailStatus =
+      fullEmail.status ?? "Unclassified";
+
+    if (poc2Outcome.status === "fulfilled") {
+      const result = poc2Outcome.value;
+
+      const prediction = String(result?.prediction ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[_-]+/g, " ");
+
+      const label = String(
+        result?.label ??
+          result?.predicted_label ??
+          result?.classification ??
+          result?.prediction_label ??
+          ""
+      )
+        .trim()
+        .toLowerCase()
+        .replace(/[_-]+/g, " ");
+
+      const rawClassId = result?.class_id ?? result?.predicted_class;
+
+      const classId =
+        rawClassId === undefined || rawClassId === null
+          ? Number.NaN
+          : Number(rawClassId);
+
+      if (["review", "needs review"].includes(prediction)) {
+        status = "Unclassified";
+      } else if (["spam", "junk"].includes(prediction)) {
+        status = "Spam";
+      } else if (
+        ["non spam", "ham", "legitimate", "ham/legitimate"].includes(
+          prediction
         )
-    """)
+      ) {
+        status = "Safe";
+      } else if (["needs review", "review"].includes(label)) {
+        status = "Unclassified";
+      } else if (["spam", "junk", "1"].includes(label)) {
+        status = "Spam";
+      } else if (
+        [
+          "ham",
+          "legitimate",
+          "ham/legitimate",
+          "not spam",
+          "non spam",
+        ].includes(label)
+      ) {
+        status = "Safe";
+      } else if (classId === 1) {
+        status = "Spam";
+      } else if (classId === 0) {
+        status = "Safe";
+      }
 
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_poc4_cache_user
-        ON poc4_category_cache(user_id)
-    """)
+      if (status === "Unclassified") {
+        console.log(
+          `POC2 requires review or returned an unknown result for ${email.subject}:`,
+          result
+        );
+      }
+    } else {
+      console.error(
+        `POC2 failed for ${email.subject}:`,
+        poc2Outcome.reason
+      );
+    }
 
-    return conn
+    // POC3: Phishing / Legitimate / Review.
+    let phishingStatus: PhishingStatus =
+      fullEmail.phishingStatus ?? "Unclassified";
 
+    if (poc3Outcome.status === "fulfilled") {
+      const result = poc3Outcome.value;
+      const poc3Security = result?.poc3_security ?? {};
 
-def poc4_content_hash(subject, body):
-    normalized_subject = clean_text(subject).lower()
-    normalized_body = clean_text(body).lower()
+      const rawPoc3Decision =
+        poc3Security?.final_decision ??
+        poc3Security?.model_final_decision ??
+        poc3Security?.model_prediction ??
+        result?.final_decision ??
+        result?.model_final_decision ??
+        result?.label ??
+        result?.predicted_label ??
+        result?.prediction_label ??
+        result?.prediction;
 
-    content = (
-        POC4_CACHE_VERSION
-        + "\n"
-        + normalized_subject
-        + "\n"
-        + normalized_body
-    )
+      const label = String(rawPoc3Decision ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/[_-]+/g, " ");
 
-    return hashlib.sha256(
-        content.encode("utf-8")
-    ).hexdigest()
+      if (["review", "needs review"].includes(label)) {
+        phishingStatus = "Review";
+      } else if (
+        ["phishing", "phish", "malicious"].includes(label)
+      ) {
+        phishingStatus = "Phishing";
+      } else if (
+        [
+          "legitimate",
+          "legit",
+          "safe",
+          "ham",
+          "non phishing",
+          "not phishing",
+        ].includes(label)
+      ) {
+        phishingStatus = "Legitimate";
+      }
 
+      if (phishingStatus === "Unclassified") {
+        console.warn(
+          `POC3 did not return a recognized POC3-specific decision for ${email.subject}:`,
+          result
+        );
+      }
+    } else {
+      console.error(
+        `POC3 failed for ${email.subject}:`,
+        poc3Outcome.reason
+      );
+    }
 
-# ---------------------------------------------------------
-# POC2 MODEL STATUS
-# ---------------------------------------------------------
+    if (activeUserIdRef.current !== userId) return fullEmail;
 
-poc2_model_loaded = False
-poc2_model_error = None
+    return {
+      ...fullEmail,
+      status,
+      phishingStatus,
+    };
+  };
 
-try:
-    load_selected_model()
-    poc2_model_loaded = True
+  const loadClassifiedEmails = async (): Promise<void> => {
+    let userId = activeUserIdRef.current;
 
-    logger.info(
-        "POC2: Exact selected Spam/Ham model loaded and validated."
-    )
+    if (!userId) {
+      try {
+        const authenticatedUser = await getAuthenticatedUser();
+        activateUser(authenticatedUser);
+        userId = authenticatedUser.id;
+      } catch (error) {
+        console.error("Could not identify the authenticated user:", error);
+        setEmailError(
+          error instanceof Error ? error.message : "Please sign in again."
+        );
+        return;
+      }
+    }
 
-except POC2ModelError as exc:
-    poc2_model_error = str(exc)
+    if (!userId) {
+      setEmailError("No authenticated user was found.");
+      return;
+    }
 
-    logger.exception(
-        "POC2: Selected model could not be loaded or validated."
-    )
+    const requestedUserId = userId;
+    const existingPromise = classificationPromiseRef.current;
 
+    if (
+      existingPromise &&
+      existingPromise.userId === requestedUserId
+    ) {
+      setIsLoadingEmails(true);
 
-# ---------------------------------------------------------
-# MODEL LOADER
-# ---------------------------------------------------------
+      try {
+        const results = await existingPromise.promise;
 
-def load_model(path):
-    if not os.path.isfile(path):
-        logger.warning("Model file not found: %s", path)
-        return None
-
-    try:
-        bundle = joblib.load(path)
-        logger.info("Loaded model: %s", path)
-        return bundle
-
-    except Exception:
-        logger.exception("Could not load model: %s", path)
-        return None
-
-
-phishing_bundle = load_model(PHISHING_MODEL_PATH)
-categorization_bundle = load_model(CATEGORIZATION_MODEL_PATH)
-
-
-# ---------------------------------------------------------
-# COMMON HELPERS
-# ---------------------------------------------------------
-
-def clean_text(value):
-    value = str(value or "")
-    value = re.sub(r"<[^>]+>", " ", value)
-    value = re.sub(r"\s+", " ", value)
-    return value.strip()
-
-
-def error_response(message, status=500):
-    return jsonify({
-        "success": False,
-        "error": message,
-    }), status
-
-
-def get_request_text(data, *keys):
-    for key in keys:
-        value = data.get(key)
-
-        if value is not None and str(value).strip():
-            return str(value).strip()
-
-    return ""
-
-
-def get_request_value(data, *keys):
-    """Return the first non-empty supplied value without coercion."""
-    for key in keys:
-        value = data.get(key)
-
-        if value is None:
-            continue
-
-        if isinstance(value, str):
-            if value.strip():
-                return value
-        else:
-            return value
-
-    return ""
-
-
-# ---------------------------------------------------------
-# PERSISTENT THREAT HISTORY
-# ---------------------------------------------------------
-
-THREAT_HISTORY_DB = os.path.join(
-    BASE_DIR, "auth_users.sqlite3"
-)
-
-
-def history_connection():
-    conn = sqlite3.connect(THREAT_HISTORY_DB)
-    conn.row_factory = sqlite3.Row
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS threat_scan_history (
-            email_id TEXT PRIMARY KEY,
-            threat_json TEXT,
-            scanned INTEGER NOT NULL DEFAULT 1,
-            scanned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    return conn
-
-
-@app.route("/api/threat-history", methods=["GET"])
-def get_threat_history():
-    try:
-        with history_connection() as conn:
-            rows = conn.execute("""
-                SELECT email_id, threat_json
-                FROM threat_scan_history
-                ORDER BY scanned_at DESC
-            """).fetchall()
-
-        threats = []
-        scanned_ids = []
-
-        for row in rows:
-            scanned_ids.append(str(row["email_id"]))
-
-            if row["threat_json"]:
-                try:
-                    threats.append(json.loads(row["threat_json"]))
-                except (TypeError, json.JSONDecodeError):
-                    logger.warning(
-                        "Invalid saved threat JSON for %s",
-                        row["email_id"],
-                    )
-
-        return jsonify({
-            "success": True,
-            "threats": threats,
-            "scanned_ids": scanned_ids,
-        })
-
-    except Exception:
-        logger.exception("Threat history read failed")
-        return error_response("Could not load threat scan history")
-
-
-@app.route("/api/threat-history", methods=["POST"])
-def save_threat_history():
-    try:
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        email_id = str(data.get("email_id") or "").strip()
-
-        if not email_id:
-            return error_response("email_id is required.", 400)
-
-        threat = data.get("threat")
-
-        if threat is not None and not isinstance(threat, dict):
-            return error_response(
-                "threat must be an object or null.",
-                400,
-            )
-
-        required = {
-            "id", "sender", "subject", "type", "email",
-            "category", "reason", "body", "time",
-            "spamPrediction", "phishingPrediction",
+        if (activeUserIdRef.current === requestedUserId) {
+          setClassifiedEmails(results);
+          setHasLoadedEmails(true);
         }
-
-        if threat is not None and not required.issubset(threat):
-            return error_response(
-                "Threat record is missing required fields.",
-                400,
-            )
-
-        if (
-            threat is not None
-            and str(threat.get("type", "")).upper()
-            not in {"SPAM", "PHISHING"}
-        ):
-            return error_response(
-                "Threat type must be SPAM or PHISHING.",
-                400,
-            )
-
-        encoded = (
-            json.dumps(threat, ensure_ascii=False)
-            if threat is not None else None
-        )
-
-        with history_connection() as conn:
-            conn.execute("""
-                INSERT INTO threat_scan_history (
-                    email_id, threat_json, scanned, scanned_at
-                )
-                VALUES (?, ?, 1, ?)
-                ON CONFLICT(email_id) DO UPDATE SET
-                    threat_json = excluded.threat_json,
-                    scanned = 1,
-                    scanned_at = excluded.scanned_at
-            """, (
-                email_id,
-                encoded,
-                datetime.now(timezone.utc).isoformat(),
-            ))
-
-        return jsonify({
-            "success": True,
-            "email_id": email_id,
-        })
-
-    except Exception:
-        logger.exception("Threat history save failed")
-        return error_response("Could not save threat scan history")
-
-
-# ---------------------------------------------------------
-# COMPOSE EMAIL AND PERSISTENT DRAFTS
-# ---------------------------------------------------------
-
-MAIL_STORAGE_DB = os.path.join(
-    BASE_DIR, "smartmail_mail.sqlite3"
-)
-
-
-def mail_connection():
-    conn = sqlite3.connect(MAIL_STORAGE_DB)
-    conn.row_factory = sqlite3.Row
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS mail_drafts (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            recipient TEXT NOT NULL DEFAULT '',
-            subject TEXT NOT NULL DEFAULT '',
-            body TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL
-        )
-    """)
-
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_mail_drafts_user
-        ON mail_drafts(user_id)
-    """)
-
-    return conn
-
-
-def authenticated_mail_user():
-    try:
-        user = get_current_user()
-
-        if not user:
-            return None
-
-        if isinstance(user, dict):
-            user_id = user.get("user_id")
-        else:
-            user_id = user["user_id"]
-
-        if user_id is None:
-            return None
-
-        return str(user_id)
-
-    except Exception:
-        logger.exception("Could not verify current mail user")
-        return None
-
-
-register_gmail_oauth_routes(
-    app,
-    authenticated_mail_user,
-)
-
-
-# ---------------------------------------------------------
-# USER-SPECIFIC EMAIL FEEDBACK
-# ---------------------------------------------------------
-
-EMAIL_FEEDBACK_DB = os.path.join(
-    BASE_DIR, "email_feedback.sqlite3"
-)
-
-
-def feedback_connection():
-    conn = sqlite3.connect(
-        EMAIL_FEEDBACK_DB,
-        timeout=30,
-    )
-
-    conn.row_factory = sqlite3.Row
-
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS email_feedback (
-            id TEXT PRIMARY KEY,
-            user_id TEXT NOT NULL,
-            email_id TEXT NOT NULL,
-            classification TEXT NOT NULL,
-            feedback_type TEXT NOT NULL,
-            comment TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL
-        )
-    """)
-
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_email_feedback_user
-        ON email_feedback(user_id, created_at)
-    """)
-
-    return conn
-
-
-@app.route("/api/feedback", methods=["POST"])
-def submit_email_feedback():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response(
-            "Please sign in to submit feedback.",
-            401,
-        )
-
-    try:
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        email_id = str(data.get("email_id") or "").strip()
-        classification = str(
-            data.get("classification") or ""
-        ).strip().upper()
-
-        feedback_type = str(
-            data.get("feedback_type") or ""
-        ).strip().upper()
-
-        comment = str(data.get("comment") or "").strip()
-
-        if not email_id:
-            return error_response("Email ID is required.", 400)
-
-        if len(email_id) > 256:
-            return error_response("Invalid email ID.", 400)
-
-        if classification not in {"PHISHING", "SPAM", "REVIEW"}:
-            return error_response(
-                "Invalid email classification.",
-                400,
-            )
-
-        if feedback_type not in {"HELPFUL", "NOT_HELPFUL"}:
-            return error_response(
-                "Choose Helpful or Not helpful.",
-                400,
-            )
-
-        if len(comment) > 2000:
-            return error_response(
-                "Feedback comment cannot exceed 2000 characters.",
-                400,
-            )
-
-        try:
-            email_data = fetch_email_content_for_user(
-                user_id,
-                email_id,
-            )
-        except Exception:
-            logger.exception(
-                "Could not verify feedback email for user %s",
-                user_id,
-            )
-            return error_response(
-                "Could not verify this email. Please try again.",
-                503,
-            )
-
-        if not email_data:
-            return error_response(
-                "This email could not be found in your account.",
-                404,
-            )
-
-        feedback_id = str(uuid.uuid4())
-        created_at = datetime.now(timezone.utc).isoformat()
-
-        with feedback_connection() as conn:
-            conn.execute("""
-                INSERT INTO email_feedback (
-                    id, user_id, email_id, classification,
-                    feedback_type, comment, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (
-                feedback_id,
-                user_id,
-                email_id,
-                classification,
-                feedback_type,
-                comment,
-                created_at,
-            ))
-
-        logger.info(
-            "Email feedback saved for authenticated user %s",
-            user_id,
-        )
-
-        return jsonify({
-            "success": True,
-            "message": "Feedback submitted successfully.",
-            "feedback_id": feedback_id,
-        }), 201
-
-    except Exception:
-        logger.exception("Could not save email feedback.")
-        return error_response(
-            "Could not submit feedback. Please try again.",
-            500,
-        )
-
-
-# ---------------------------------------------------------
-# EMAIL VALIDATION AND SMTP HELPERS
-# ---------------------------------------------------------
-
-def valid_email_address(address):
-    address = str(address or "").strip()
-
-    if not address or len(address) > 254:
-        return False
-
-    parsed_name, parsed_address = parseaddr(address)
-
-    if parsed_address != address:
-        return False
-
-    return bool(re.fullmatch(
-        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
-        r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
-        r"[A-Za-z0-9])?"
-        r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
-        r"[A-Za-z0-9])?)+",
-        address,
-    ))
-
-
-def get_mail_credentials():
-    email_address = (
-        os.getenv("SMARTMAIL_EMAIL") or ""
-    ).strip()
-
-    app_password = (
-        os.getenv("SMARTMAIL_APP_PASSWORD") or ""
-    ).replace(" ", "")
-
-    return email_address, app_password
-
-
-# ---------------------------------------------------------
-# MAIL ACCOUNT
-# ---------------------------------------------------------
-
-@app.route("/api/mail/account", methods=["GET"])
-def get_mail_account():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response(
-            "Please sign in to SmartMail.",
-            401,
-        )
-
-    try:
-        gmail_status = get_gmail_status(user_id)
-
-        if not isinstance(gmail_status, dict):
-            raise RuntimeError(
-                "Gmail status returned an invalid response."
-            )
-
-        if not gmail_status.get("connected"):
-            return jsonify({
-                "success": True,
-                "connected": False,
-                "from": None,
-                "message": "No Gmail account is connected.",
-            })
-
-        email_address = gmail_status.get("gmail_address")
-
-        if not email_address:
-            return jsonify({
-                "success": True,
-                "connected": False,
-                "from": None,
-                "message": "Connected Gmail address is unavailable.",
-            })
-
-        return jsonify({
-            "success": True,
-            "connected": True,
-            "from": email_address,
-            "gmail_address": email_address,
-        })
-
-    except Exception:
-        logger.exception(
-            "Could not retrieve Gmail account for user %s",
-            user_id,
-        )
-        return error_response(
-            "Could not retrieve the connected Gmail account.",
-            503,
-        )
-
-
-# ---------------------------------------------------------
-# MAIL DRAFTS
-# ---------------------------------------------------------
-
-@app.route("/api/mail/drafts", methods=["GET"])
-def get_mail_drafts():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response(
-            "Please sign in to SmartMail.",
-            401,
-        )
-
-    try:
-        with mail_connection() as conn:
-            rows = conn.execute("""
-                SELECT id, recipient, subject, body, updated_at
-                FROM mail_drafts
-                WHERE user_id = ?
-                ORDER BY updated_at DESC
-            """, (user_id,)).fetchall()
-
-        drafts = [
+      } catch (error) {
+        console.error(error);
+      } finally {
+        if (activeUserIdRef.current === requestedUserId) {
+          setIsLoadingEmails(false);
+        }
+      }
+
+      return;
+    }
+
+    setIsLoadingEmails(true);
+    setEmailError("");
+
+    const scanPromise = (async (): Promise<SelectedEmail[]> => {
+      const freshEmails = await fetchGmailEmails(requestedUserId);
+
+      if (activeUserIdRef.current !== requestedUserId) return [];
+
+      const cachedEmails = readCachedEmails(requestedUserId);
+
+      try {
+        const legacyCachesFound = LEGACY_CACHE_KEYS.filter((key) =>
+          localStorage.getItem(key)
+        );
+
+        if (legacyCachesFound.length > 0) {
+          console.info(
+            "Old global classification caches were found and left untouched. " +
+              "They are not being imported into the current user's cache:",
+            legacyCachesFound
+          );
+        }
+      } catch (error) {
+        console.warn("Could not inspect legacy classification caches:", error);
+      }
+
+      const cachedById = new Map(
+        cachedEmails.map((email) => [email.id, email])
+      );
+
+      // Keep every Gmail message visible and overlay saved classifications.
+      const results: SelectedEmail[] = freshEmails.map((email) => {
+        const cached = cachedById.get(email.id);
+
+        if (!cached) return email;
+
+        return {
+          ...email,
+          status: cached.status ?? "Unclassified",
+          phishingStatus: cached.phishingStatus ?? "Unclassified",
+        };
+      });
+
+      if (activeUserIdRef.current !== requestedUserId) return [];
+
+      setClassifiedEmails(results);
+      setHasLoadedEmails(true);
+
+      const emailsToClassify = results.filter(
+        (email) =>
+          email.status === "Unclassified" ||
+          email.phishingStatus === "Unclassified"
+      );
+
+      const BODY_BATCH_SIZE = 50;
+      const bodyMap: Record<string, unknown> = {};
+
+      let bodyFetchStopped = false;
+
+      for (
+        let index = 0;
+        index < emailsToClassify.length;
+        index += BODY_BATCH_SIZE
+      ) {
+        if (activeUserIdRef.current !== requestedUserId) return [];
+
+        const bodyBatch = emailsToClassify.slice(
+          index,
+          index + BODY_BATCH_SIZE
+        );
+
+        try {
+          const bodyResponse = await fetch(
+            `${API_BASE}/api/poc1/emails/batch-bodies`,
             {
-                "id": row["id"],
-                "recipient": row["recipient"],
-                "subject": row["subject"],
-                "body": row["body"],
-                "updated_at": row["updated_at"],
+              method: "POST",
+              credentials: "include",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                uids: bodyBatch.map((email) => email.id),
+              }),
             }
-            for row in rows
-        ]
-
-        return jsonify({
-            "success": True,
-            "drafts": drafts,
-        })
-
-    except Exception:
-        logger.exception("Could not load mail drafts")
-        return error_response("Could not load drafts")
-
-
-@app.route("/api/mail/drafts", methods=["POST"])
-def save_mail_draft():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response(
-            "Please sign in to SmartMail.",
-            401,
-        )
-
-    try:
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        draft_id = str(data.get("id") or "").strip()
-        recipient = str(data.get("recipient") or "").strip()
-        subject = str(data.get("subject") or "")
-        body = str(data.get("body") or "")
-
-        if len(recipient) > 254:
-            return error_response("Recipient address is too long.", 400)
-
-        if len(subject) > 998:
-            return error_response("Subject is too long.", 400)
-
-        if len(body) > 1000000:
-            return error_response("Message is too large.", 400)
-
-        if not draft_id:
-            draft_id = str(uuid.uuid4())
-
-        updated_at = datetime.now(timezone.utc).isoformat()
-
-        with mail_connection() as conn:
-            existing = conn.execute("""
-                SELECT id
-                FROM mail_drafts
-                WHERE id = ? AND user_id = ?
-            """, (draft_id, user_id)).fetchone()
-
-            if existing:
-                conn.execute("""
-                    UPDATE mail_drafts
-                    SET recipient = ?, subject = ?, body = ?,
-                        updated_at = ?
-                    WHERE id = ? AND user_id = ?
-                """, (
-                    recipient, subject, body,
-                    updated_at, draft_id, user_id,
-                ))
-            else:
-                draft_id = str(uuid.uuid4())
-
-                conn.execute("""
-                    INSERT INTO mail_drafts (
-                        id, user_id, recipient,
-                        subject, body, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (
-                    draft_id, user_id, recipient,
-                    subject, body, updated_at,
-                ))
-
-        return jsonify({
-            "success": True,
-            "message": "Draft saved successfully.",
-            "draft": {
-                "id": draft_id,
-                "recipient": recipient,
-                "subject": subject,
-                "body": body,
-                "updated_at": updated_at,
-            },
-        })
-
-    except Exception:
-        logger.exception("Could not save mail draft")
-        return error_response("Could not save draft")
-
-
-@app.route("/api/mail/drafts/<draft_id>", methods=["DELETE"])
-def delete_mail_draft(draft_id):
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response(
-            "Please sign in to SmartMail.",
-            401,
-        )
-
-    try:
-        with mail_connection() as conn:
-            cursor = conn.execute("""
-                DELETE FROM mail_drafts
-                WHERE id = ? AND user_id = ?
-            """, (draft_id, user_id))
-
-        if cursor.rowcount == 0:
-            return error_response("Draft not found.", 404)
-
-        return jsonify({
-            "success": True,
-            "message": "Draft deleted successfully.",
-        })
-
-    except Exception:
-        logger.exception("Could not delete mail draft")
-        return error_response("Could not delete draft")
-
-
-# ---------------------------------------------------------
-# SEND EMAIL
-# ---------------------------------------------------------
-
-@app.route("/api/mail/send", methods=["POST"])
-def send_mail():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response(
-            "Please sign in to SmartMail.",
-            401,
-        )
-
-    try:
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        recipient = str(data.get("recipient") or "").strip()
-        subject = str(data.get("subject") or "").strip()
-        body = str(data.get("body") or "")
-        draft_id = str(data.get("draft_id") or "").strip()
-
-        if not valid_email_address(recipient):
-            return error_response(
-                "Enter a valid recipient email address.",
-                400,
-            )
-
-        if not subject:
-            return error_response("Enter an email subject.", 400)
-
-        if not body.strip():
-            return error_response(
-                "Enter a message before sending.",
-                400,
-            )
-
-        if len(subject) > 998 or len(body) > 1000000:
-            return error_response(
-                "Email content exceeds the allowed size.",
-                400,
-            )
-
-        sender, app_password = get_mail_credentials()
-
-        if not sender or not app_password:
-            return error_response(
-                "Gmail SMTP is not configured on the backend.",
-                503,
-            )
-
-        if not valid_email_address(sender):
-            return error_response(
-                "The configured Gmail sender address is invalid.",
-                503,
-            )
-
-        message = EmailMessage()
-        message["From"] = sender
-        message["To"] = recipient
-        message["Subject"] = subject
-        message.set_content(body)
-
-        logger.info("Starting Gmail SMTP connection.")
-        logger.info("SMTP sender configured: %s", bool(sender))
-        logger.info("SMTP password configured: %s", bool(app_password))
-        logger.info("SMTP password length: %s", len(app_password))
-
-        with smtplib.SMTP_SSL(
-            "smtp.gmail.com", 465, timeout=30
-        ) as smtp:
-            logger.info("SMTP connection established.")
-            smtp.login(sender, app_password)
-            logger.info("SMTP authentication successful.")
-            smtp.send_message(message)
-            logger.info("SMTP message submitted successfully.")
-
-        if draft_id:
-            with mail_connection() as conn:
-                conn.execute("""
-                    DELETE FROM mail_drafts
-                    WHERE id = ? AND user_id = ?
-                """, (draft_id, user_id))
-
-        logger.info(
-            "Mail successfully sent for SmartMail user %s",
-            user_id,
-        )
-
-        return jsonify({
-            "success": True,
-            "message": "Email sent successfully.",
-        })
-
-    except smtplib.SMTPAuthenticationError as exc:
-        logger.error(
-            "Gmail SMTP authentication rejected. Code: %s",
-            getattr(exc, "smtp_code", "unknown"),
-        )
-        return error_response(
-            "Gmail could not authenticate the connected account. "
-            "Check the backend Gmail configuration.",
-            502,
-        )
-
-    except smtplib.SMTPServerDisconnected:
-        logger.exception(
-            "Gmail SMTP server disconnected during sending."
-        )
-        return error_response(
-            "Gmail disconnected during the sending process.",
-            502,
-        )
-
-    except (smtplib.SMTPException, OSError):
-        logger.exception("Gmail SMTP sending failed")
-        return error_response(
-            "Could not send the email through Gmail.",
-            502,
-        )
-
-    except Exception:
-        logger.exception("Email sending failed")
-        return error_response("Email sending failed")
-
-
-# ---------------------------------------------------------
-# HOME AND HEALTH
-# ---------------------------------------------------------
-
-@app.route("/", methods=["GET"])
-def home():
-    return jsonify({
-        "success": True,
-        "message": "SmartMail Security API is running",
-        "pocs": [
-            "POC 1 - Email Read and Unread",
-            "POC 2 - Spam and Ham Detection",
-            "POC 3 - Phishing Detection",
-            "POC 4 - Email Categorization",
-            "POC 6 - Email Flooding Detection",
-        ],
-    })
-
-
-@app.route("/api/health", methods=["GET"])
-def health():
-    return jsonify({
-        "success": True,
-        "backend": "running",
-        "poc2_model_loaded": poc2_model_loaded,
-        "poc3_model_loaded": phishing_bundle is not None,
-        "poc4_model_loaded": categorization_bundle is not None,
-        "poc6_available": callable(analyze_email_flooding),
-    })
-
-
-# ---------------------------------------------------------
-# POC 1 - LIVE GMAIL EMAIL READ AND UNREAD
-# ---------------------------------------------------------
-
-@app.route("/api/poc1/emails", methods=["GET"])
-def get_poc1_emails():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response("Please sign in to SmartMail.", 401)
-
-    try:
-        logger.info(
-            "POC1: Fetching inbox for authenticated Gmail user."
-        )
-
-        live_emails = fetch_read_unread_emails_for_user(user_id)
-
-        if not isinstance(live_emails, list):
-            raise RuntimeError(
-                "Gmail retrieval returned an invalid email list."
-            )
-
-        emails = []
-
-        for item in live_emails:
-            if not isinstance(item, dict):
-                continue
-
-            email_id = str(
-                item.get("id") or item.get("email_id") or ""
-            ).strip()
-
-            if not email_id:
-                continue
-
-            sender_address = str(item.get("address") or "").strip()
-            sender_name = str(item.get("sender") or "").strip()
-
-            read_status = str(
-                item.get("readStatus")
-                or item.get("read_status")
-                or ("Unread" if item.get("unread") else "Read")
-            )
-
-            emails.append({
-                "id": email_id,
-                "email_id": email_id,
-                "sender": (
-                    sender_address or sender_name or "Unknown sender"
-                ),
-                "sender_name": sender_name,
-                "address": sender_address,
-                "subject": str(item.get("subject") or "(No subject)"),
-                "preview": str(
-                    item.get("preview")
-                    or "Open email to view its message preview."
-                ),
-                "time": str(item.get("time") or ""),
-                "read_status": read_status,
-                "unread": bool(
-                    item.get(
-                        "unread",
-                        read_status.lower() == "unread",
-                    )
-                ),
-            })
-
-        logger.info(
-            "POC1: Retrieved %s Gmail emails.",
-            len(emails),
-        )
-
-        return jsonify({
-            "success": True,
-            "poc": "POC 1 - Email Read and Unread",
-            "source": "gmail_api_oauth",
-            "count": len(emails),
-            "emails": emails,
-        })
-
-    except Exception:
-        logger.exception("POC1 OAuth Gmail inbox retrieval failed")
-        return error_response(
-            "Could not retrieve emails. Check that your Gmail account is connected.",
-            503,
-        )
-
-
-@app.route("/api/poc1/emails/batch-bodies", methods=["POST"])
-def get_poc1_email_bodies_batch():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response("Please sign in to SmartMail.", 401)
-
-    try:
-        payload = request.get_json(silent=True) or {}
-        requested_ids = payload.get("uids", payload.get("ids", []))
-
-        if not isinstance(requested_ids, list):
-            return error_response(
-                "Email IDs must be provided as a list.",
-                400,
-            )
-
-        email_ids = list(dict.fromkeys(
-            str(value).strip()
-            for value in requested_ids
-            if value is not None and str(value).strip()
-        ))
-
-        if not email_ids:
-            return error_response(
-                "No valid email IDs supplied.",
-                400,
-            )
-
-        if len(email_ids) > 200:
-            return error_response(
-                "Too many email IDs supplied. Maximum is 200.",
-                400,
-            )
-
-        bodies = fetch_email_bodies_for_user(user_id, email_ids)
-
-        if not isinstance(bodies, dict):
-            raise RuntimeError(
-                "Gmail batch body retrieval returned invalid data."
-            )
-
-        return jsonify({
-            "success": True,
-            "count": len(bodies),
-            "requested_count": len(email_ids),
-            "bodies": bodies,
-        })
-
-    except Exception:
-        logger.exception(
-            "POC1 OAuth Gmail batch body retrieval failed"
-        )
-        return error_response(
-            "Could not retrieve email bodies.",
-            503,
-        )
-
-
-@app.route("/api/poc1/emails/<email_id>", methods=["GET"])
-def get_poc1_email_content(email_id):
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response("Please sign in to SmartMail.", 401)
-
-    try:
-        email_data = fetch_email_content_for_user(
-            user_id,
-            email_id,
-        )
-
-        if not email_data:
-            return error_response("Email not found.", 404)
-
-        return jsonify({
-            "success": True,
-            "poc": "POC 1 - Email Read and Unread",
-            "email": email_data,
-        })
-
-    except Exception:
-        logger.exception(
-            "POC1 OAuth Gmail email detail fetch failed"
-        )
-        return error_response(
-            "Could not fetch the selected email.",
-            503,
-        )
-
-
-# ---------------------------------------------------------
-# POC 2 - SPAM AND HAM DETECTION
-# ---------------------------------------------------------
-
-@app.route("/api/poc2/detect", methods=["POST"])
-def detect_spam_ham():
-    try:
-        if not poc2_model_loaded:
-            return jsonify({
-                "success": False,
-                "error": (
-                    "The selected POC2 Spam/Ham model is unavailable. "
-                    "Check the model file and SHA-256 validation."
-                ),
-                "result": unavailable_poc2_result(),
-            }), 503
-
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        subject = get_request_value(data, "subject")
-
-        body = get_request_value(
-            data, "body", "email", "text", "content"
-        )
-
-        sender = get_request_value(
-            data, "sender", "address", "from"
-        )
-
-        receiver = get_request_value(
-            data, "receiver", "to", "receiver_email"
-        )
-
-        result = predict_poc2_email(
-            subject=subject,
-            body=body,
-            sender=sender,
-            receiver=receiver,
-        )
-
-        return jsonify({
-            "success": True,
-            "poc": 2,
-            "name": "Spam and Ham Detection",
-            **result,
-        })
-
-    except ValueError as exc:
-        return error_response(str(exc), 400)
-
-    except POC2ModelError:
-        logger.exception("POC2 selected model prediction failed")
-
-        return jsonify({
-            "success": False,
-            "error": "POC2 model prediction failed.",
-            "result": unavailable_poc2_result(),
-        }), 503
-
-    except Exception:
-        logger.exception("POC2 Spam/Ham detection failed")
-        return error_response(
-            "Spam/Ham detection failed.",
-            500,
-        )
-
-
-
-# ---------------------------------------------------------
-# POC 3 - PHISHING SECURITY ANALYSIS
-# ---------------------------------------------------------
-
-@app.route("/api/poc3/detect", methods=["POST"])
-def detect_poc3_phishing():
-    try:
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        payload = {
-            "sender": get_request_value(data, "sender", "address", "from"),
-            "display_name": get_request_value(data, "display_name"),
-            "reply_to": get_request_value(data, "reply_to"),
-            "subject": get_request_value(data, "subject"),
-            "body": get_request_value(data, "body", "email", "text", "content"),
-            "receiver": get_request_value(data, "receiver", "to", "receiver_email"),
-            "html_body": get_request_value(data, "html_body"),
-            "headers": data.get("headers", {}),
-            "attachments": data.get("attachments", []),
+          );
+
+          if (activeUserIdRef.current !== requestedUserId) return [];
+
+          if (!bodyResponse.ok) {
+            const errorText = await bodyResponse.text().catch(() => "");
+            throw new Error(
+              `Batch body request failed: HTTP ${bodyResponse.status}. ${errorText}`
+            );
+          }
+
+          const bodyData = await bodyResponse.json();
+
+          if (activeUserIdRef.current !== requestedUserId) return [];
+
+          if (
+            bodyData?.success !== true ||
+            !bodyData.bodies ||
+            typeof bodyData.bodies !== "object"
+          ) {
+            throw new Error("Batch body endpoint returned invalid data.");
+          }
+
+          Object.assign(bodyMap, bodyData.bodies);
+
+          console.info(
+            `Retrieved ${Object.keys(bodyMap).length} email bodies so far for user ${requestedUserId}.`
+          );
+        } catch (error) {
+          console.error(
+            `Could not retrieve Gmail body batch starting at ${index}:`,
+            error
+          );
+
+          // Stop after the first failed request.
+          // Do not repeatedly call Gmail during a quota cooldown.
+          bodyFetchStopped = true;
+          break;
+        }
+      }
+
+      if (activeUserIdRef.current !== requestedUserId) return [];
+
+      const emailsWithBodies: Array<{
+        email: SelectedEmail;
+        body: string;
+      }> = [];
+
+      let missingBodyCount = 0;
+
+      for (const email of emailsToClassify) {
+        const body = extractEmailBody(bodyMap[email.id]);
+
+        if (body.trim()) {
+          emailsWithBodies.push({ email, body });
+        } else {
+          missingBodyCount += 1;
+        }
+      }
+
+      console.info(
+        `Body retrieval summary for user ${requestedUserId}: ` +
+          `${emailsWithBodies.length} usable bodies, ` +
+          `${missingBodyCount} missing bodies` +
+          (bodyFetchStopped
+            ? " (retrieval stopped after a failed batch)."
+            : ".")
+      );
+
+      const CLASSIFICATION_BATCH_SIZE = 10;
+
+      for (
+        let index = 0;
+        index < emailsWithBodies.length;
+        index += CLASSIFICATION_BATCH_SIZE
+      ) {
+        if (activeUserIdRef.current !== requestedUserId) return [];
+
+        const batch = emailsWithBodies.slice(
+          index,
+          index + CLASSIFICATION_BATCH_SIZE
+        );
+
+        const batchResults = await Promise.all(
+          batch.map(({ email, body }) =>
+            classifyEmail(email, body, requestedUserId)
+          )
+        );
+
+        if (activeUserIdRef.current !== requestedUserId) return [];
+
+        const updatedById = new Map(
+          batchResults.map((email) => [email.id, email])
+        );
+
+        for (let i = 0; i < results.length; i += 1) {
+          const updated = updatedById.get(results[i].id);
+
+          if (updated) {
+            results[i] = updated;
+          }
         }
 
-        result = analyze_poc3_email(payload)
+        saveCachedEmails(requestedUserId, results);
+        setClassifiedEmails([...results]);
+      }
 
-        return jsonify({
-            "success": True,
-            "poc": 3,
-            "name": "Phishing Security Analysis",
-            **result,
-        })
+      if (activeUserIdRef.current !== requestedUserId) return [];
 
-    except ValueError as exc:
-        return error_response(str(exc), 400)
+      // All Gmail messages remain in memory.
+      // Only classified records are written to localStorage.
+      saveCachedEmails(requestedUserId, results);
+      setClassifiedEmails(results);
+      setHasLoadedEmails(true);
 
-    except Exception:
-        logger.exception("POC3 phishing analysis failed")
-        return error_response(
-            "POC3 phishing analysis failed.",
-            500,
+      const scanSummary = results
+        .filter(
+          (email) =>
+            email.status !== "Unclassified" ||
+            email.phishingStatus !== "Unclassified"
         )
+        .map((email) => ({
+          email_id: email.id,
+          scanned: true,
+          phishing_status: email.phishingStatus ?? "Unclassified",
+          is_phishing: email.phishingStatus === "Phishing",
+          threat:
+            email.status === "Unclassified"
+              ? null
+              : {
+                  id: email.id,
+                  sender: email.sender,
+                  subject: email.subject,
+                  type: email.status,
+                  email: email.address,
+                  time: email.time,
+                },
+        }));
 
-# ---------------------------------------------------------
-# POC 6 - EMAIL FLOODING DETECTION
-# FULL INBOX SUPPORT - REPORT ONLY
-# ---------------------------------------------------------
+      try {
+        localStorage.setItem(
+          getScanCacheKey(requestedUserId),
+          JSON.stringify(scanSummary)
+        );
+      } catch (error) {
+        console.warn(
+          "Could not save compact scan results:",
+          error
+        );
+      }
 
-@app.route("/api/poc6/detect", methods=["POST"])
-def detect_email_flooding():
-    try:
-        data = request.get_json(silent=True)
+      return results;
+    })();
 
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object containing an emails list.",
-                400,
-            )
+    const promiseEntry = {
+      userId: requestedUserId,
+      promise: scanPromise,
+    };
 
-        emails = data.get("emails")
+    classificationPromiseRef.current = promiseEntry;
 
-        if not isinstance(emails, list) or not emails:
-            return error_response(
-                "Provide a non-empty 'emails' list.",
-                400,
-            )
+    try {
+      const results = await scanPromise;
 
-        for index, email_item in enumerate(emails, start=1):
-            if not isinstance(email_item, dict):
-                return error_response(
-                    f"Email record {index} must be a JSON object.",
-                    400,
-                )
+      if (activeUserIdRef.current === requestedUserId) {
+        setClassifiedEmails(results);
+        setHasLoadedEmails(true);
+      }
+    } catch (error) {
+      if (activeUserIdRef.current === requestedUserId) {
+        console.error("Dashboard email loading failed:", error);
+        setEmailError(
+          error instanceof Error
+            ? error.message
+            : "Unable to load your emails."
+        );
+      }
+    } finally {
+      if (classificationPromiseRef.current === promiseEntry) {
+        classificationPromiseRef.current = null;
+      }
 
-            if not str(email_item.get("sender", "")).strip():
-                return error_response(
-                    f"Email record {index} is missing its sender.",
-                    400,
-                )
+      if (activeUserIdRef.current === requestedUserId) {
+        setIsLoadingEmails(false);
+      }
+    }
+  };
 
-            if not str(email_item.get("timestamp", "")).strip():
-                return error_response(
-                    f"Email record {index} is missing its timestamp.",
-                    400,
-                )
+  const loadNotifications = async () => {
+    setPage("Notifications");
+    setDashboardView("Notifications");
+    setShowAccountMenu(false);
+    setIsLoadingNotifications(true);
+    setNotificationError("");
 
-        logger.info(
-            "POC6: Starting analysis of %s submitted email records.",
-            len(emails),
-        )
+    try {
+      await loadClassifiedEmails();
+    } catch (error) {
+      setNotificationError(
+        error instanceof Error
+          ? error.message
+          : "Unable to load notifications."
+      );
+    } finally {
+      setIsLoadingNotifications(false);
+    }
+  };
 
-        results = analyze_email_flooding(emails)
+  const handleGlobalRefresh = () => {
+    if (page === "Notifications") {
+      void loadNotifications();
+    } else {
+      void loadClassifiedEmails();
+    }
+  };
 
-        if not isinstance(results, list):
-            raise RuntimeError(
-                "POC6 detector returned an invalid result."
-            )
+  useEffect(() => {
+    const handleLoginSuccess = async () => {
+      try {
+        const authenticatedUser = await getAuthenticatedUser();
 
-        if len(results) != len(emails):
-            raise RuntimeError(
-                "POC6 result count does not match submitted email count. "
-                f"Submitted: {len(emails)}, Analysed: {len(results)}."
-            )
+        activateUser(authenticatedUser);
 
-        high_risk = sum(
-            result["risk_level"] == "HIGH"
-            for result in results
-        )
+        setPage("Dashboard");
+        setDashboardView("Dashboard");
+        setSelectedRecentEmail(null);
+        setShowAccountMenu(false);
 
-        medium_risk = sum(
-            result["risk_level"] == "MEDIUM"
-            for result in results
-        )
+        await loadClassifiedEmails();
+      } catch (error) {
+        console.error(
+          "Could not initialize the logged-in account:",
+          error
+        );
 
-        low_risk = sum(
-            result["risk_level"] == "LOW"
-            for result in results
-        )
+        clearActiveUser();
+        setPage("Login");
+      }
+    };
 
-        logger.info(
-            "POC6 completed | Submitted: %s | Analysed: %s | "
-            "High: %s | Medium: %s | Low: %s",
-            len(emails),
-            len(results),
-            high_risk,
-            medium_risk,
-            low_risk,
-        )
+    window.addEventListener("smartmail-login-success", handleLoginSuccess);
 
-        return jsonify({
-            "success": True,
-            "poc": 6,
-            "name": "Email Flooding Detection",
-            "emails_submitted": len(emails),
-            "emails_analysed": len(results),
-            "summary": {
-                "high_risk": high_risk,
-                "medium_risk": medium_risk,
-                "low_risk": low_risk,
-            },
-            "results": results,
-            "action": (
-                "REPORT ONLY - NO EMAIL WAS MOVED OR DELETED"
-            ),
-        })
+    return () => {
+      window.removeEventListener(
+        "smartmail-login-success",
+        handleLoginSuccess
+      );
+    };
+  }, []);
 
-    except (ValueError, TypeError) as exc:
-        return error_response(
-            f"Invalid POC6 email data: {str(exc)}",
-            400,
-        )
+  const goDashboard = () => {
+    setPage("Dashboard");
+    setDashboardView("Dashboard");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+  };
 
-    except Exception:
-        logger.exception("POC6 email flooding detection failed")
-        return error_response(
-            "Email flooding detection failed."
-        )
+  const openInbox = () => {
+    setPage("Inbox");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+
+    if (!hasLoadedEmails) void loadClassifiedEmails();
+  };
+
+  const openEmailDetection = () => {
+    setPage("EmailDetection");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+  };
+
+  const openCategories = () => {
+    setPage("Categories");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+  };
+
+  const openSpamPhishing = () => {
+    setPage("SpamPhishing");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+  };
+
+  const openReview = () => {
+    setPage("Review");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+
+    if (!hasLoadedEmails) void loadClassifiedEmails();
+  };
+
+  const openSettings = () => {
+    setPage("Settings");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+  };
+
+  const openRecentEmail = (email: SelectedEmail) => {
+    setPreviousPage(page);
+    setSelectedRecentEmail(email);
+    setPage("RecentEmail");
+    setShowAccountMenu(false);
+  };
+
+  const openSharedInboxEmail = async (
+    email: SelectedEmail
+  ): Promise<SelectedEmail> => {
+    const userId = activeUserIdRef.current;
+
+    if (!userId) {
+      throw new Error("Please sign in again to open this email.");
+    }
+
+    const fullEmail = await fetchEmailDetails(email, userId);
+
+    if (activeUserIdRef.current !== userId) {
+      throw new Error("The active account changed. Please try again.");
+    }
+
+    const correctedEmail: SelectedEmail = {
+      ...fullEmail,
+      status: email.status,
+      phishingStatus: email.phishingStatus ?? "Unclassified",
+    };
+
+    setPreviousPage("Inbox");
+    setSelectedRecentEmail(correctedEmail);
+    setPage("RecentEmail");
+
+    return correctedEmail;
+  };
+
+  const openDashboardView = (view: DashboardView) => {
+    setDashboardView(view);
+    setPage("Dashboard");
+    setSelectedRecentEmail(null);
+    setShowAccountMenu(false);
+
+    if (
+      view === "Total Emails" ||
+      view === "Safe Emails" ||
+      view === "Spam Emails" ||
+      view === "Phishing Emails"
+    ) {
+      void loadClassifiedEmails();
+    }
+  };
+
+  useEffect(() => {
+    const handleOpenNotifications = () => {
+      void loadNotifications();
+    };
+
+    const handleOpenProfile = () => {
+      setPage("Dashboard");
+      setDashboardView("Profile");
+      setSelectedRecentEmail(null);
+      setShowAccountMenu(false);
+    };
+
+    window.addEventListener("open-notifications", handleOpenNotifications);
+    window.addEventListener("open-profile", handleOpenProfile);
+
+    return () => {
+      window.removeEventListener(
+        "open-notifications",
+        handleOpenNotifications
+      );
+      window.removeEventListener("open-profile", handleOpenProfile);
+    };
+  }, []);
+
+  const handleNavKeyDown = (
+    event: KeyboardEvent<HTMLDivElement>,
+    action: () => void
+  ) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      action();
+    }
+  };
+
+  const getFilteredEmails = () => {
+    if (dashboardView === "Safe Emails") {
+      return classifiedEmails.filter((email) => email.status === "Safe");
+    }
+
+    if (dashboardView === "Spam Emails") {
+      return classifiedEmails.filter((email) => email.status === "Spam");
+    }
+
+    if (dashboardView === "Phishing Emails") {
+      return classifiedEmails.filter(
+        (email) => email.phishingStatus === "Phishing"
+      );
+    }
+
+    return classifiedEmails;
+  };
+
+ const unreadCount = classifiedEmails.filter(
+  (email) => email.unread
+).length;
+
+const reviewEmails: SelectedEmail[] = classifiedEmails.filter(
+  (email) => email.phishingStatus === "Review"
+);
 
 
-# ---------------------------------------------------------
-# STARTUP
-# ---------------------------------------------------------
+  const displayName =
+    currentUser?.name || currentUser?.email || "Account";
 
-if __name__ == "__main__":
-    logger.info("============================================")
-    logger.info("PHISHSENSE APP.PY - UPDATED CORS VERSION")
-    logger.info("File being executed: %s", os.path.abspath(__file__))
-    logger.info("Backend address: https://127.0.0.1:5000")
-    logger.info("Allowed frontend origins: %s", ALLOWED_FRONTEND_ORIGINS)
-    logger.info("============================================")
+  const displayRole = currentUser?.role || "User";
 
-    cert_file = os.path.join(BASE_DIR, "localhost+1.pem")
-    key_file = os.path.join(BASE_DIR, "localhost+1-key.pem")
+  const initials =
+    displayName
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part.charAt(0).toUpperCase())
+      .join("") || "U";
 
-    if not os.path.isfile(cert_file) or not os.path.isfile(key_file):
-        raise FileNotFoundError(
-            "Local HTTPS certificate files were not found: "
-            f"{cert_file} and {key_file}"
-        )
+  const renderSidebar = (activePage: string) => (
+    <aside className="sidebar">
+      <div className="brand">
+        <div className="brand-icon">
+          <ShieldCheck size={22} />
+        </div>
+        <div className="brand-text">
+          <h2>PhishSense</h2>
+          <span>SECURITY</span>
+        </div>
+      </div>
 
-    app.run(
-        host="127.0.0.1",
-        port=5000,
-        debug=True,
-        ssl_context=(cert_file, key_file),
-    )
+      <nav className="sidebar-nav">
+        <div
+          className={"nav-item " + (activePage === "Dashboard" ? "active" : "")}
+          onClick={goDashboard}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(event) => handleNavKeyDown(event, goDashboard)}
+        >
+          <LayoutDashboard size={18} />
+          <span>Dashboard</span>
+        </div>
 
+        <div
+          className={"nav-item " + (activePage === "Inbox" ? "active" : "")}
+          onClick={openInbox}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(event) => handleNavKeyDown(event, openInbox)}
+        >
+          <InboxIcon size={18} />
+          <span>Inbox</span>
+        </div>
+
+        <div
+          className={
+            "nav-item " + (activePage === "EmailDetection" ? "active" : "")
+          }
+          onClick={openEmailDetection}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(event) => handleNavKeyDown(event, openEmailDetection)}
+        >
+          <ShieldCheck size={18} />
+          <span>Email Detection</span>
+        </div>
+
+        <div
+          className={
+            "nav-item " + (activePage === "Categories" ? "active" : "")
+          }
+          onClick={openCategories}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(event) => handleNavKeyDown(event, openCategories)}
+        >
+          <FolderOpen size={18} />
+          <span>Categories</span>
+        </div>
+
+        <div
+          className={
+            "nav-item " + (activePage === "SpamPhishing" ? "active" : "")
+          }
+          onClick={openSpamPhishing}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(event) => handleNavKeyDown(event, openSpamPhishing)}
+        >
+          <ShieldAlert size={18} />
+          <span>Spam / Phishing</span>
+        </div>
+
+        <div
+          className={"nav-item " + (activePage === "Review" ? "active" : "")}
+          onClick={openReview}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(event) => handleNavKeyDown(event, openReview)}
+        >
+          <ClipboardCheck size={18} />
+          <span>Review</span>
+        </div>
+
+        <div
+          className={"nav-item " + (activePage === "Settings" ? "active" : "")}
+          onClick={openSettings}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(event) => handleNavKeyDown(event, openSettings)}
+        >
+          <Settings size={18} />
+          <span>PhishSense Settings</span>
+        </div>
+      </nav>
+
+      <div className="threat-engine">
+        <div className="engine-heading">
+          <ShieldCheck size={15} />
+          <span>AI THREAT ENGINE</span>
+        </div>
+        <div className="engine-status">
+          <span className="online-dot"></span>
+          <span>Monitoring emails</span>
+        </div>
+        <div className="online-status">● ENGINE ONLINE</div>
+      </div>
+    </aside>
+  );
+
+  const renderTopBar = (title: string) => (
+    <header className="top-bar">
+      <div className="page-title">
+        <span>{title}</span>
+      </div>
+
+      <div className="top-actions">
+        <button
+          type="button"
+          onClick={handleGlobalRefresh}
+          disabled={isLoadingEmails || isLoadingNotifications}
+          title="Refresh emails"
+          aria-label="Refresh emails"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            width: "40px",
+            height: "40px",
+            minWidth: "40px",
+            padding: 0,
+            marginRight: "8px",
+            border: "1px solid #8b5cf6",
+            borderRadius: "10px",
+            backgroundColor: "#7c3aed",
+            color: "#ffffff",
+            cursor:
+              isLoadingEmails || isLoadingNotifications
+                ? "not-allowed"
+                : "pointer",
+            opacity:
+              isLoadingEmails || isLoadingNotifications ? 0.6 : 1,
+            boxShadow: "0 3px 10px rgba(124, 58, 237, 0.3)",
+            transition: "all 0.2s ease",
+          }}
+        >
+          <RefreshCw size={19} strokeWidth={2.5} />
+        </button>
+
+        <button
+          className="notification"
+          onClick={loadNotifications}
+          title="Open notifications"
+          type="button"
+        >
+          <Bell size={18} />
+          {unreadCount > 0 && (
+            <span className="notification-count">
+              {unreadCount > 99 ? "99+" : unreadCount}
+            </span>
+          )}
+        </button>
+
+        <div style={{ position: "relative" }}>
+          <button
+            className="profile"
+            onClick={() => setShowAccountMenu((previous) => !previous)}
+            title="Open account menu"
+            type="button"
+          >
+            <div className="profile-avatar">{initials}</div>
+            <div className="profile-info">
+              <strong>{displayName}</strong>
+              <span>{displayRole}</span>
+            </div>
+          </button>
+
+          {showAccountMenu && (
+            <div
+              style={{
+                position: "absolute",
+                top: "calc(100% + 8px)",
+                right: 0,
+                width: "250px",
+                background: "var(--card-bg, #ffffff)",
+                color: "var(--text-primary, #111827)",
+                border: "1px solid var(--border-color, #e5e7eb)",
+                borderRadius: "12px",
+                boxShadow: "0 10px 25px rgba(0,0,0,0.12)",
+                padding: "8px",
+                zIndex: 1000,
+              }}
+            >
+              <div style={{ padding: "10px 12px" }}>
+                <strong
+                  style={{
+                    display: "block",
+                    fontSize: "14px",
+                    overflowWrap: "anywhere",
+                  }}
+                >
+                  {displayName}
+                </strong>
+
+                <span
+                  style={{
+                    fontSize: "12px",
+                    color: "var(--text-secondary, #6b7280)",
+                    overflowWrap: "anywhere",
+                  }}
+                >
+                  {currentUser?.email || displayRole}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  clearActiveUser();
+                  setPage("Login");
+                }}
+                style={{
+                  width: "100%",
+                  border: "none",
+                  background: "transparent",
+                  color: "inherit",
+                  textAlign: "left",
+                  padding: "10px 12px",
+                  borderRadius: "8px",
+                  cursor: "pointer",
+                  fontSize: "14px",
+                }}
+              >
+                + Add another account
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+
+  if (page === "Login") {
+    return <LoginApp />;
+  }
+
+  if (page === "Notifications") {
+    return (
+      <div className="app">
+        {renderSidebar("Dashboard")}
+        <main className="main-content">
+          {renderTopBar("Notifications")}
+
+          <section
+            className="dashboard-detail-page"
+            style={{ padding: "28px" }}
+          >
+            <div
+              className="dashboard-detail-card"
+              style={{ width: "100%", maxWidth: "none" }}
+            >
+              <button
+                type="button"
+                onClick={goDashboard}
+                title="Back to Dashboard"
+                aria-label="Back to Dashboard"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  width: "42px",
+                  height: "42px",
+                  padding: 0,
+                  marginBottom: "18px",
+                  border: "2px solid #8b5cf6",
+                  borderRadius: "11px",
+                  backgroundColor: "#7c3aed",
+                  color: "#ffffff",
+                  cursor: "pointer",
+                  boxShadow: "0 3px 12px rgba(124, 58, 237, 0.4)",
+                  transition: "all 0.2s ease",
+                }}
+              >
+                <ArrowLeft size={21} strokeWidth={2.7} />
+              </button>
+
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "16px",
+                  flexWrap: "wrap",
+                  marginBottom: "22px",
+                }}
+              >
+                <div>
+                  <h1 style={{ marginBottom: "6px" }}>Recent Emails</h1>
+                  <p style={{ margin: 0 }}>
+                    Messages from your connected Gmail inbox
+                  </p>
+                </div>
+              </div>
+
+              {isLoadingNotifications && (
+                <div style={{ padding: "35px", textAlign: "center" }}>
+                  <Loader2 size={25} />
+                  <p>Loading and checking your Gmail emails...</p>
+                </div>
+              )}
+
+              {notificationError && (
+                <p style={{ color: "#dc2626" }}>{notificationError}</p>
+              )}
+
+              {!isLoadingNotifications &&
+                !notificationError &&
+                classifiedEmails.map((email) => (
+                  <button
+                    key={email.id}
+                    className="email-item"
+                    onClick={() => openRecentEmail(email)}
+                    type="button"
+                    style={{
+                      width: "100%",
+                      textAlign: "left",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div className="email-avatar">
+                      <Mail size={17} />
+                    </div>
+
+                    <div className="email-content">
+                      <strong>{email.sender}</strong>
+                      <span>{email.subject}</span>
+                      <small>{email.preview}</small>
+                    </div>
+
+                    <div
+                      className={
+                        "email-status " +
+                        (email.status === "Safe"
+                          ? "safe-status"
+                          : email.status === "Spam"
+                            ? "spam-status"
+                            : "")
+                      }
+                    >
+                      {email.status === "Safe" && <ShieldCheck size={12} />}
+                      {email.status === "Spam" && <Ban size={12} />}
+                      {email.status}
+                    </div>
+
+                    {email.phishingStatus === "Phishing" && (
+                      <span
+                        style={{
+                          color: "#dc2626",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          marginLeft: "8px",
+                        }}
+                      >
+                        <AlertTriangle
+                          size={13}
+                          style={{
+                            display: "inline",
+                            verticalAlign: "middle",
+                            marginRight: "4px",
+                          }}
+                        />
+                        Phishing warning
+                      </span>
+                    )}
+
+                    {email.phishingStatus === "Review" && (
+                      <span
+                        style={{
+                          color: "#b45309",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          marginLeft: "8px",
+                        }}
+                      >
+                        Review recommended
+                      </span>
+                    )}
+
+                    <div className="email-time">{email.time}</div>
+                    {email.unread && <span className="online-dot"></span>}
+                  </button>
+                ))}
+
+              {!isLoadingNotifications &&
+                !notificationError &&
+                classifiedEmails.length === 0 && (
+                  <p>No emails were found in your Gmail inbox.</p>
+                )}
+            </div>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (page === "RecentEmail" && selectedRecentEmail) {
+    return (
+      <div className="app">
+        {renderSidebar(
+          previousPage === "Review" ? "Review" : previousPage
+        )}
+
+        <main className="main-content">
+          {renderTopBar("Email Details")}
+
+          <section className="dashboard-detail-page">
+            <div className="dashboard-detail-card">
+              <button
+                className="back-dashboard-btn"
+                onClick={() => {
+                  if (previousPage === "Review") {
+                    setPage("Review");
+                  } else if (
+                    previousPage === "Notifications" ||
+                    dashboardView === "Notifications"
+                  ) {
+                    setPage("Notifications");
+                  } else if (previousPage === "Inbox") {
+                    setPage("Inbox");
+                  } else if (previousPage === "SpamPhishing") {
+                    setPage("SpamPhishing");
+                  } else {
+                    goDashboard();
+                  }
+                }}
+                type="button"
+              >
+                <ChevronRight
+                  size={16}
+                  style={{ transform: "rotate(180deg)" }}
+                />
+                Back
+              </button>
+
+              <div className="email-detail-header">
+                <div className="detail-avatar">
+                  {selectedRecentEmail.sender.charAt(0)}
+                </div>
+
+                <div className="detail-sender">
+                  <h2>{selectedRecentEmail.sender}</h2>
+                  <span>{selectedRecentEmail.address}</span>
+                </div>
+
+                <span
+                  className={
+                    "inbox-status " +
+                    selectedRecentEmail.status.toLowerCase()
+                  }
+                >
+                  {selectedRecentEmail.status === "Safe" && (
+                    <ShieldCheck size={13} />
+                  )}
+                  {selectedRecentEmail.status === "Spam" && (
+                    <Ban size={13} />
+                  )}
+                  {selectedRecentEmail.status}
+                </span>
+              </div>
+
+              <div className="email-detail-content">
+                <h2>{selectedRecentEmail.subject}</h2>
+
+                {selectedRecentEmail.phishingStatus === "Phishing" && (
+                  <div
+                    role="alert"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "10px",
+                      padding: "13px 16px",
+                      margin: "14px 0",
+                      border: "1px solid #fecaca",
+                      borderRadius: "10px",
+                      background: "#fef2f2",
+                      color: "#b91c1c",
+                      fontSize: "14px",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <AlertTriangle size={19} />
+                    POC3 Security Warning: Potential phishing email detected.
+                  </div>
+                )}
+
+                {selectedRecentEmail.phishingStatus === "Review" && (
+                  <div
+                    role="status"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "10px",
+                      padding: "13px 16px",
+                      margin: "14px 0",
+                      border: "1px solid #fcd34d",
+                      borderRadius: "10px",
+                      background: "#fffbeb",
+                      color: "#92400e",
+                      fontSize: "14px",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <AlertTriangle size={19} />
+                    POC3: Manual review recommended. Verify the sender and email details.
+                  </div>
+                )}
+
+                {selectedRecentEmail.phishingStatus === "Legitimate" && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      margin: "12px 0",
+                      color: "#15803d",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                    }}
+                  >
+                    <ShieldCheck size={16} />
+                    POC3: No phishing warning detected.
+                  </div>
+                )}
+
+                <p className="detail-time">{selectedRecentEmail.time}</p>
+                <div className="detail-divider"></div>
+                <p className="detail-body">
+                  {selectedRecentEmail.body ?? selectedRecentEmail.preview}
+                </p>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (page === "Review") {
+    return (
+      <div className="app">
+        {renderSidebar("Review")}
+
+        <main className="main-content">
+          {renderTopBar("Review")}
+
+          <section
+            className="dashboard-detail-page"
+            style={{ padding: "28px" }}
+          >
+            <div
+              className="dashboard-detail-card"
+              style={{ width: "100%", maxWidth: "none" }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "16px",
+                  flexWrap: "wrap",
+                  marginBottom: "22px",
+                }}
+              >
+                <div>
+                  <h1 style={{ marginBottom: "7px" }}>
+                    Emails Requiring Review
+                  </h1>
+                  <p style={{ margin: 0 }}>
+                    Emails that POC3 has marked for manual verification.
+                  </p>
+                </div>
+
+                <div
+                  style={{
+                    padding: "10px 16px",
+                    borderRadius: "10px",
+                    background: "rgba(245, 158, 11, 0.12)",
+                    color: "#b45309",
+                    fontWeight: 700,
+                    fontSize: "14px",
+                  }}
+                >
+                  {reviewEmails.length} Gmail review email(s)
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: "13px 16px",
+                  marginBottom: "24px",
+                  border: "1px solid #fcd34d",
+                  borderRadius: "10px",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  color: "var(--text-primary, #78350f)",
+                  fontSize: "13px",
+                  lineHeight: 1.6,
+                }}
+              >
+                <strong>What does Review mean?</strong>
+                <p style={{ margin: "5px 0 0" }}>
+                  These messages need an additional manual check. Review does
+                  not automatically mean that an email is phishing or legitimate.
+                </p>
+              </div>
+
+              <div style={{ marginBottom: "28px" }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "12px",
+                    flexWrap: "wrap",
+                    marginBottom: "14px",
+                  }}
+                >
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: "19px" }}>
+                      Sample Review Emails
+                    </h2>
+                    <p style={{ margin: "5px 0 0", fontSize: "13px" }}>
+                      Five demonstration messages to show how the Review page works.
+                    </p>
+                  </div>
+
+                  <span
+                    style={{
+                      padding: "5px 10px",
+                      borderRadius: "20px",
+                      background: "rgba(124, 58, 237, 0.12)",
+                      color: "#7c3aed",
+                      fontSize: "12px",
+                      fontWeight: 700,
+                    }}
+                  >
+                    5 SAMPLES
+                  </span>
+                </div>
+
+                <div className="email-list">
+                  {REVIEW_SAMPLE_EMAILS.map((email) => (
+                    <button
+                      className="email-item"
+                      key={email.id}
+                      onClick={() => openRecentEmail(email)}
+                      type="button"
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div className="email-avatar">
+                        <Mail size={17} />
+                      </div>
+
+                      <div className="email-content">
+                        <strong>{email.sender}</strong>
+                        <span>{email.subject}</span>
+                        <small>{email.preview}</small>
+                        <small
+                          style={{
+                            color: "var(--text-secondary, #6b7280)",
+                            marginTop: "4px",
+                          }}
+                        >
+                          {email.address}
+                        </small>
+                      </div>
+
+                      <span
+                        style={{
+                          padding: "5px 9px",
+                          borderRadius: "7px",
+                          background: "rgba(124, 58, 237, 0.12)",
+                          color: "#7c3aed",
+                          fontSize: "11px",
+                          fontWeight: 800,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        SAMPLE
+                      </span>
+
+                      <span
+                        style={{
+                          padding: "5px 9px",
+                          borderRadius: "7px",
+                          background: "rgba(245, 158, 11, 0.14)",
+                          color: "#b45309",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <AlertTriangle
+                          size={12}
+                          style={{
+                            display: "inline",
+                            verticalAlign: "middle",
+                            marginRight: "4px",
+                          }}
+                        />
+                        Review
+                      </span>
+
+                      <div className="email-time">{email.time}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  borderTop: "1px solid var(--border-color, #e5e7eb)",
+                  paddingTop: "24px",
+                }}
+              >
+                <div style={{ marginBottom: "14px" }}>
+                  <h2 style={{ margin: 0, fontSize: "19px" }}>
+                    Your Gmail Review Emails
+                  </h2>
+                  <p style={{ margin: "5px 0 0", fontSize: "13px" }}>
+                    Actual Gmail messages classified as Review by POC3.
+                  </p>
+                </div>
+
+                {isLoadingEmails && (
+                  <div style={{ padding: "24px", textAlign: "center" }}>
+                    <Loader2 size={23} />
+                    <p>Loading your Gmail review emails...</p>
+                  </div>
+                )}
+
+                {emailError && (
+                  <p style={{ color: "#dc2626" }}>{emailError}</p>
+                )}
+
+                {!isLoadingEmails &&
+                  !emailError &&
+                  reviewEmails.length === 0 && (
+                    <div
+                      style={{
+                        padding: "25px",
+                        border: "1px dashed var(--border-color, #d1d5db)",
+                        borderRadius: "10px",
+                        textAlign: "center",
+                      }}
+                    >
+                      <ClipboardCheck
+                        size={27}
+                        style={{
+                          marginBottom: "8px",
+                          color: "#b45309",
+                        }}
+                      />
+                      <p style={{ margin: 0, fontWeight: 600 }}>
+                        No Gmail emails currently require review.
+                      </p>
+                      <p
+                        style={{
+                          margin: "6px 0 0",
+                          fontSize: "13px",
+                          color: "var(--text-secondary, #6b7280)",
+                        }}
+                      >
+                        When POC3 classifies a Gmail message as Review, it will
+                        appear here.
+                      </p>
+                    </div>
+                  )}
+
+                {!isLoadingEmails &&
+                  !emailError &&
+                  reviewEmails.map((email) => (
+                    <button
+                      className="email-item"
+                      key={email.id}
+                      onClick={() => openRecentEmail(email)}
+                      type="button"
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div className="email-avatar">
+                        <Mail size={17} />
+                      </div>
+
+                      <div className="email-content">
+                        <strong>{email.sender}</strong>
+                        <span>{email.subject}</span>
+                        <small>{email.preview}</small>
+                      </div>
+
+                      <span
+                        style={{
+                          padding: "5px 9px",
+                          borderRadius: "7px",
+                          background: "rgba(245, 158, 11, 0.14)",
+                          color: "#b45309",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                        }}
+                      >
+                        <AlertTriangle
+                          size={12}
+                          style={{
+                            display: "inline",
+                            verticalAlign: "middle",
+                            marginRight: "4px",
+                          }}
+                        />
+                        Review
+                      </span>
+
+                      <div className="email-time">{email.time}</div>
+                    </button>
+                  ))}
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    );
+  }
+
+  if (page === "EmailDetection") {
+    return (
+      <div className="app">
+        {renderSidebar("EmailDetection")}
+        <main className="main-content">
+          {renderTopBar("Email Detection")}
+          <EmailDetection onOpenLogin={signOutToLogin} />
+        </main>
+      </div>
+    );
+  }
+
+  if (page === "Categories") {
+    return (
+      <div className="app">
+        {renderSidebar("Categories")}
+        <main className="main-content">
+          {renderTopBar("Categories")}
+          <Categories />
+        </main>
+      </div>
+    );
+  }
+
+  if (page === "SpamPhishing") {
+    return (
+      <div className="app">
+        {renderSidebar("SpamPhishing")}
+        <main className="main-content">
+          {renderTopBar("Spam / Phishing")}
+          <SpamPhishing />
+        </main>
+      </div>
+    );
+  }
+
+  if (page === "Settings") {
+    return (
+      <div className="app">
+        {renderSidebar("Settings")}
+        <main className="main-content">
+          {renderTopBar("PhishSense Settings")}
+          <SettingsPage
+            onSignOut={signOutToLogin}
+            isDarkMode={isDarkMode}
+            onToggleDarkMode={() =>
+              setIsDarkMode((previous) => !previous)
+            }
+          />
+        </main>
+      </div>
+    );
+  }
+
+  if (page === "Inbox") {
+    return (
+      <div className="app">
+        {renderSidebar("Inbox")}
+        <main className="main-content">
+          {renderTopBar("Inbox")}
+          <Inbox
+            emails={classifiedEmails}
+            loading={isLoadingEmails}
+            error={emailError}
+            onRefresh={loadClassifiedEmails}
+            onOpenEmail={openSharedInboxEmail}
+          />
+        </main>
+      </div>
+    );
+  }
+
+  const filteredEmails = getFilteredEmails();
+
+  return (
+    <div className="app">
+      {renderSidebar("Dashboard")}
+
+      <main className="main-content">
+        {renderTopBar(
+          dashboardView === "Dashboard" ? "Dashboard" : dashboardView
+        )}
+
+        {dashboardView === "Dashboard" && (
+          <>
+            <section className="welcome-section">
+              <div>
+                <h1>Welcome back 👋</h1>
+                <p>
+                  Here's what's happening with your email security today.
+                </p>
+              </div>
+
+              <button
+                className="check-email-btn"
+                onClick={openInbox}
+                type="button"
+              >
+                <Mail size={16} />
+                Check Emails
+              </button>
+            </section>
+
+            <section className="stats-grid">
+  <button
+    className="stat-card"
+    onClick={() => openDashboardView("Total Emails")}
+    type="button"
+  >
+    <div className="stat-card-top">
+      <div className="stat-icon total">
+        <Mail size={18} />
+      </div>
+      <span className="stat-label">TOTAL EMAILS</span>
+    </div>
+    <h2>{gmailEmails.length}</h2>
+    <p className="stat-description">Emails in Gmail inbox</p>
+  </button>
+
+  <button
+    className="stat-card"
+    onClick={() => openDashboardView("Safe Emails")}
+    type="button"
+  >
+    <div className="stat-card-top">
+      <div className="stat-icon safe">
+        <ShieldCheck size={18} />
+      </div>
+      <span
+        className="stat-label"
+        style={{ fontSize: "15px", fontWeight: 700, letterSpacing: "0.3px" }}
+      >
+        SAFE EMAILS
+      </span>
+    </div>
+    <p className="stat-description">Safe messages detected</p>
+  </button>
+
+  <button
+    className="stat-card"
+    onClick={() => openDashboardView("Spam Emails")}
+    type="button"
+  >
+    <div className="stat-card-top">
+      <div className="stat-icon spam">
+        <Ban size={18} />
+      </div>
+      <span
+        className="stat-label"
+        style={{ fontSize: "15px", fontWeight: 700, letterSpacing: "0.3px" }}
+      >
+        SPAM EMAILS
+      </span>
+    </div>
+    <p className="stat-description">Spam messages detected</p>
+  </button>
+
+  <button
+    className="stat-card"
+    onClick={() => openDashboardView("Phishing Emails")}
+    type="button"
+  >
+    <div className="stat-card-top">
+      <div className="stat-icon phishing">
+        <AlertTriangle size={18} />
+      </div>
+      <span
+        className="stat-label"
+        style={{ fontSize: "15px", fontWeight: 700, letterSpacing: "0.3px" }}
+      >
+        PHISHING EMAILS
+      </span>
+    </div>
+    <p className="stat-description">Phishing messages detected</p>
+  </button>
+</section>
+            <section className="dashboard-section">
+              <div className="section-header">
+                <div>
+                  <h2>Recent Emails</h2>
+                  <p>Latest messages from your Gmail inbox</p>
+                </div>
+                <button
+                  className="view-all-btn"
+                  onClick={loadNotifications}
+                  type="button"
+                >
+                  View all <ChevronRight size={14} />
+                </button>
+              </div>
+
+              <div className="email-list">
+                {gmailEmails.slice(0, 7).map((email) => {
+                  const classified = classifiedEmails.find(
+                    (item) => item.id === email.id
+                  );
+
+                  return (
+                    <button
+                      className="email-item"
+                      key={email.id}
+                      onClick={() =>
+                        openRecentEmail(classified ?? email)
+                      }
+                      type="button"
+                    >
+                      <div className="email-avatar">
+                        <Mail size={17} />
+                      </div>
+
+                      <div className="email-content">
+                        <strong>{email.sender}</strong>
+                        <span>{email.subject}</span>
+                      </div>
+
+                      {classified && (
+                        <span className="email-time">
+                          {classified.status}
+                          {classified.phishingStatus === "Phishing"
+                            ? " · Phishing warning"
+                            : ""}
+                        </span>
+                      )}
+
+                      {classified?.phishingStatus === "Review" && (
+                        <span
+                          style={{
+                            color: "#b45309",
+                            fontSize: "12px",
+                            fontWeight: 700,
+                            marginLeft: "8px",
+                          }}
+                        >
+                          Review recommended
+                        </span>
+                      )}
+
+                      <div className="email-time">{email.time}</div>
+                    </button>
+                  );
+                })}
+
+                {gmailEmails.length === 0 && (
+                  <p>
+                    No Gmail messages loaded yet. Open Inbox or Notifications
+                    to load emails.
+                  </p>
+                )}
+              </div>
+            </section>
+
+            <div className="bottom-grid">
+              <section className="dashboard-section">
+                <div className="section-header">
+                  <div>
+                    <h2>Threat Overview</h2>
+                    <p>Based on POC2 spam/ham classifications</p>
+                  </div>
+                </div>
+
+                <div className="threat-overview">
+                  {[
+                    {
+                      name: "Safe",
+                      status: "Safe",
+                      className: "safe-progress",
+                      dot: "safe-dot",
+                    },
+                    {
+                      name: "Spam",
+                      status: "Spam",
+                      className: "spam-progress",
+                      dot: "spam-dot",
+                    },
+                  ].map((item) => {
+                    const count = classifiedEmails.filter(
+                      (email) => email.status === item.status
+                    ).length;
+
+                    const total = classifiedEmails.length;
+
+                    const percentage =
+                      total > 0
+                        ? Math.round((count / total) * 100)
+                        : 0;
+
+                    return (
+                      <div className="threat-row" key={item.status}>
+                        <div className="threat-info">
+                          <span className="threat-name">
+                            <span className={"threat-dot " + item.dot}></span>
+                            {item.name}
+                          </span>
+                          <strong>{percentage}%</strong>
+                        </div>
+
+                        <div className="progress-track">
+                          <div
+                            className={
+                              "progress-fill " + item.className
+                            }
+                            style={{ width: percentage + "%" }}
+                          ></div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+
+            <section className="ai-engine-card">
+              <div className="ai-engine-icon">
+                <ShieldAlert size={25} />
+              </div>
+
+              <div className="ai-engine-content">
+                <span className="ai-small-title">POWERED BY AI</span>
+                <h2>PhishShield AI Engine</h2>
+                <p>
+                  Gmail messages are analyzed using the existing machine
+                  learning spam detection model and independent phishing
+                  detection model.
+                </p>
+
+                <div className="ai-features">
+                  <span>
+                    <Languages size={13} />
+                    Language Detection
+                  </span>
+                  <span>
+                    <Activity size={13} />
+                    NLP Analysis
+                  </span>
+                  <span>
+                    <ShieldCheck size={13} />
+                    ML Classification
+                  </span>
+                  <span>
+                    <AlertTriangle size={13} />
+                    Risk Scoring
+                  </span>
+                </div>
+              </div>
+
+              <div className="ai-active">
+                <span className="online-dot"></span>
+                <strong>ACTIVE</strong>
+                <small>Protection running</small>
+              </div>
+            </section>
+          </>
+        )}
+
+        {dashboardView !== "Dashboard" && (
+          <section className="dashboard-detail-page">
+            <div
+              className="dashboard-detail-card"
+              style={{ width: "100%", maxWidth: "none" }}
+            >
+              <button
+                className="back-dashboard-btn"
+                onClick={goDashboard}
+                type="button"
+              >
+                <ChevronRight
+                  size={16}
+                  style={{ transform: "rotate(180deg)" }}
+                />
+                Back to Dashboard
+              </button>
+
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "12px",
+                  flexWrap: "wrap",
+                }}
+              >
+                <h1>{dashboardView}</h1>
+              </div>
+
+              {dashboardView === "Total Emails" && (
+                <p>{gmailEmails.length} emails received from Gmail.</p>
+              )}
+
+              {isLoadingEmails && (
+                <p>
+                  <Loader2 size={17} />
+                  Checking for new emails and classifying only new messages...
+                </p>
+              )}
+
+              {emailError && (
+                <p style={{ color: "#dc2626" }}>{emailError}</p>
+              )}
+
+              {!isLoadingEmails &&
+                !emailError &&
+                hasLoadedEmails && (
+                  <p>
+                    {filteredEmails.length}{" "}
+                    {dashboardView.toLowerCase()} found.
+                  </p>
+                )}
+
+              {!isLoadingEmails &&
+                !emailError &&
+                hasLoadedEmails &&
+                filteredEmails.length === 0 && (
+                  <p>No emails were classified into this category.</p>
+                )}
+
+              <div className="email-list">
+                {filteredEmails.map((email) => (
+                  <button
+                    className="email-item"
+                    key={email.id}
+                    onClick={() => openRecentEmail(email)}
+                    type="button"
+                  >
+                    <div className="email-avatar">
+                      <Mail size={17} />
+                    </div>
+
+                    <div className="email-content">
+                      <strong>{email.sender}</strong>
+                      <span>{email.subject}</span>
+                      <small>{email.preview}</small>
+                    </div>
+
+                    <div
+                      className={
+                        "email-status " +
+                        (email.status === "Safe"
+                          ? "safe-status"
+                          : email.status === "Spam"
+                            ? "spam-status"
+                            : "")
+                      }
+                    >
+                      {email.status === "Safe" && <ShieldCheck size={12} />}
+                      {email.status === "Spam" && <Ban size={12} />}
+                      {email.status}
+                    </div>
+
+                    {email.phishingStatus === "Phishing" && (
+                      <span
+                        style={{
+                          color: "#dc2626",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                        }}
+                      >
+                        <AlertTriangle
+                          size={13}
+                          style={{
+                            display: "inline",
+                            verticalAlign: "middle",
+                            marginRight: "4px",
+                          }}
+                        />
+                        Phishing warning
+                      </span>
+                    )}
+
+                    {email.phishingStatus === "Review" && (
+                      <span
+                        style={{
+                          color: "#b45309",
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          marginLeft: "8px",
+                        }}
+                      >
+                        Review recommended
+                      </span>
+                    )}
+
+                    <div className="email-time">{email.time}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;
