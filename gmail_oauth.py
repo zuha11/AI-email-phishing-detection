@@ -1,4 +1,4 @@
-
+﻿
 import os
 import re
 import json
@@ -20,6 +20,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
+from google.oauth2 import id_token
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -36,8 +37,8 @@ load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
 TOKEN_DB = os.path.join(BASE_DIR, "gmail_oauth_tokens.sqlite3")
 
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_CLIENT_ID = os.getenv("GMAIL_GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GMAIL_GOOGLE_CLIENT_SECRET", "").strip()
 
 GOOGLE_REDIRECT_URI = os.getenv(
     "GOOGLE_REDIRECT_URI",
@@ -74,6 +75,47 @@ GMAIL_BODY_BATCH_MAX = 200
 _GMAIL_FETCH_LOCKS = {}
 _GMAIL_FETCH_LOCKS_GUARD = threading.Lock()
 _GMAIL_QUOTA_COOLDOWNS = {}
+_GMAIL_REFRESH_IN_PROGRESS = set()
+
+
+def _refresh_gmail_in_background(user_id):
+    user_id = str(user_id)
+
+    try:
+        with _get_gmail_fetch_lock(user_id):
+            _fetch_read_unread_emails_for_user_locked(user_id)
+    except Exception:
+        logger.exception(
+            "Background Gmail inbox refresh failed for user %s.",
+            user_id,
+        )
+    finally:
+        with _GMAIL_FETCH_LOCKS_GUARD:
+            _GMAIL_REFRESH_IN_PROGRESS.discard(user_id)
+
+
+def _start_gmail_background_refresh(user_id):
+    user_id = str(user_id)
+
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        if user_id in _GMAIL_REFRESH_IN_PROGRESS:
+            return
+        _GMAIL_REFRESH_IN_PROGRESS.add(user_id)
+
+    worker = threading.Thread(
+        target=_refresh_gmail_in_background,
+        args=(user_id,),
+        daemon=True,
+        name=f"gmail-refresh-{user_id}",
+    )
+
+    try:
+        worker.start()
+    except Exception:
+        with _GMAIL_FETCH_LOCKS_GUARD:
+            _GMAIL_REFRESH_IN_PROGRESS.discard(user_id)
+        logger.exception("Could not start background Gmail refresh.")
+
 
 
 # ============================================================
@@ -152,6 +194,16 @@ def init_gmail_oauth_db():
                 user_id TEXT NOT NULL,
                 encrypted_verifier TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS gmail_watch_state (
+                user_id TEXT PRIMARY KEY,
+                gmail_address TEXT NOT NULL UNIQUE,
+                history_id TEXT NOT NULL,
+                expiration TEXT,
+                updated_at TEXT NOT NULL
             )
         """)
 
@@ -684,6 +736,63 @@ def get_gmail_status(user_id):
     }
 
 
+def start_gmail_watch(user_id):
+    """Start an independent Gmail push watch for one connected user."""
+    topic_name = os.getenv("GMAIL_PUBSUB_TOPIC", "").strip()
+    if not topic_name:
+        logger.warning("GMAIL_PUBSUB_TOPIC is not configured.")
+        return False
+
+    gmail_address = _get_saved_gmail_address(user_id)
+    if not gmail_address:
+        logger.warning("No saved Gmail address for user %s.", user_id)
+        return False
+
+    service = get_gmail_service(user_id)
+    response = service.users().watch(
+        userId="me",
+        body={
+            "topicName": topic_name,
+            "labelIds": ["INBOX"],
+            "labelFilterBehavior": "INCLUDE",
+        },
+    ).execute()
+
+    history_id = str(response["historyId"])
+    expiration = response.get("expiration")
+    expiration_text = (
+        datetime.fromtimestamp(
+            int(expiration) / 1000, timezone.utc
+        ).isoformat()
+        if expiration else None
+    )
+
+    with _connect_db() as connection:
+        connection.execute(
+            """
+            INSERT INTO gmail_watch_state
+                (user_id, gmail_address, history_id, expiration, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                gmail_address = excluded.gmail_address,
+                history_id = excluded.history_id,
+                expiration = excluded.expiration,
+                updated_at = excluded.updated_at
+            """,
+            (
+                str(user_id),
+                gmail_address.lower(),
+                history_id,
+                expiration_text,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        connection.commit()
+
+    logger.info("Gmail Watch started for application user %s.", user_id)
+    return True
+
+
 def disconnect_gmail(user_id):
     _delete_credentials(user_id)
 
@@ -977,6 +1086,16 @@ def fetch_read_unread_emails_for_user(user_id):
 
     user_id = str(user_id).strip()
 
+    # Return this user's cached inbox immediately.
+    cached = _load_inbox_cache(user_id)
+
+    if cached:
+        if not _gmail_quota_cooldown_active(user_id):
+            _start_gmail_background_refresh(user_id)
+
+        return _cached_emails_recent_first(cached)
+
+    # First-time users still need an initial synchronous Gmail fetch.
     with _get_gmail_fetch_lock(user_id):
         try:
             return _fetch_read_unread_emails_for_user_locked(user_id)
@@ -1217,8 +1336,126 @@ def send_gmail_message_for_user(
 # FLASK ROUTES
 # ============================================================
 
+
+
+def _handle_gmail_pubsub_notification(notification):
+    data = notification.get("message", {}).get("data")
+    if not data:
+        return
+
+    payload = json.loads(base64.b64decode(data).decode("utf-8"))
+    gmail_address = str(payload.get("emailAddress") or "").strip().lower()
+    notified_history_id = str(payload.get("historyId") or "").strip()
+
+    if not gmail_address or not notified_history_id:
+        return
+
+    with _connect_db() as connection:
+        row = connection.execute(
+            """
+            SELECT user_id, history_id
+            FROM gmail_watch_state
+            WHERE lower(gmail_address) = ?
+            """,
+            (gmail_address,),
+        ).fetchone()
+
+    if not row:
+        logger.warning("Pub/Sub notification for an unregistered Gmail account.")
+        return
+
+    user_id = str(row["user_id"])
+    service = get_gmail_service(user_id)
+    if not service:
+        raise RuntimeError("Gmail credentials unavailable for notification.")
+
+    with _get_gmail_fetch_lock(user_id):
+        response = service.users().history().list(
+            userId="me",
+            startHistoryId=str(row["history_id"]),
+            historyTypes=["messageAdded"],
+        ).execute()
+
+        new_ids = set()
+        for item in response.get("history", []):
+            for added in item.get("messagesAdded", []):
+                message = added.get("message", {})
+                labels = message.get("labelIds", [])
+                if message.get("id") and "INBOX" in labels:
+                    new_ids.add(str(message["id"]))
+
+        for message_id in new_ids:
+            message = service.users().messages().get(
+                userId="me",
+                id=message_id,
+                format="metadata",
+                metadataHeaders=["From", "Subject", "Date"],
+            ).execute()
+
+            email_data = _format_email(message)
+            _save_inbox_cache_item(user_id, message_id, email_data)
+
+        latest_history_id = str(
+            response.get("historyId") or notified_history_id
+        )
+
+        with _connect_db() as connection:
+            connection.execute(
+                """
+                UPDATE gmail_watch_state
+                SET history_id = ?, updated_at = ?
+                WHERE user_id = ?
+                """,
+                (
+                    latest_history_id,
+                    datetime.now(timezone.utc).isoformat(),
+                    user_id,
+                ),
+            )
+            connection.commit()
+
+        logger.info(
+            "Gmail push processed for user %s: %s new inbox messages.",
+            user_id,
+            len(new_ids),
+        )
+
+
 def register_gmail_oauth_routes(app, get_user_id):
     init_gmail_oauth_db()
+
+    @app.route("/api/gmail/pubsub", methods=["POST"])
+    def gmail_pubsub_push():
+        audience = os.getenv("GMAIL_PUBSUB_AUDIENCE", "").strip()
+        allowed_email = os.getenv("GMAIL_PUBSUB_PUSH_SERVICE_ACCOUNT", "").strip()
+
+        if not audience or not allowed_email:
+            return jsonify({"error": "Push authentication is not configured."}), 503
+
+        authorization = request.headers.get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            logger.warning("Gmail Pub/Sub auth failed: Bearer token missing.")
+            return jsonify({"error": "Unauthorized"}), 401
+        try:
+            claims = id_token.verify_oauth2_token(
+                authorization.split(" ", 1)[1],
+                Request(),
+                audience=audience,
+            )
+            if (
+                claims.get("email") != allowed_email
+                or claims.get("email_verified") is not True
+            ):
+                logger.warning("Gmail Pub/Sub identity mismatch: token_email=%s, configured_email=%s", claims.get("email"), allowed_email)
+                return jsonify({"error": "Unauthorized"}), 401
+            notification = request.get_json(silent=True) or {}
+            _handle_gmail_pubsub_notification(notification)
+            return jsonify({"success": True}), 200
+
+        except Exception:
+            logger.exception("Gmail Pub/Sub notification processing failed.")
+            return jsonify({"error": "Notification processing failed."}), 500
+
 
     @app.route("/api/gmail/oauth/start", methods=["GET"])
     def gmail_oauth_start():
@@ -1348,6 +1585,13 @@ def register_gmail_oauth_routes(app, get_user_id):
                 gmail_address,
                 credentials,
             )
+
+            try:
+                start_gmail_watch(user_id)
+            except Exception:
+                logger.exception(
+                    "Could not start Gmail Watch for user %s.", user_id
+                )
 
             logger.info(
                 "Gmail connected for application user %s.",
@@ -1479,3 +1723,5 @@ def register_gmail_oauth_routes(app, get_user_id):
             return jsonify({
                 "error": "Could not preview Gmail labels."
             }), 500
+
+

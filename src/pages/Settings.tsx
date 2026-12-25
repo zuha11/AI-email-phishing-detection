@@ -273,7 +273,7 @@ function Settings({
   const [accountStatus, setAccountStatus] = useState("");
   const [profileLoading, setProfileLoading] = useState(true);
   const [profileSaving, setProfileSaving] = useState(false);
-  const role = "Not available";
+  const role = "";
 
   // Load saved preferences when Settings mounts.
   const [preferences, setPreferences] = useState<SettingsPreferences>(
@@ -1282,7 +1282,7 @@ function Settings({
 
       <div className="settings-heading">
         <h1>PhishSense Settings</h1>
-        <p>Manage your SmartMail profile, preferences and security.</p>
+        
       </div>
 
       {notice && (
@@ -1302,7 +1302,7 @@ function Settings({
           </div>
           <div>
             <h2>Profile Settings</h2>
-            <p>Update the profile information displayed in SmartMail.</p>
+            
           </div>
         </div>
 
@@ -1596,7 +1596,7 @@ function Settings({
           <div className="settings-session-copy">
             <strong>{name || "SmartMail user"}</strong>
             <p>
-              {email || "No email address entered"} Ãƒâ€šÃ‚Â· {role}
+              {email || "No email address entered"}  {role}
             </p>
           </div>
 
@@ -1731,3 +1731,5 @@ function Settings({
 }
 
 export default Settings;
+
+

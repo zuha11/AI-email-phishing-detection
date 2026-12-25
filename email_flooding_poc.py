@@ -116,64 +116,81 @@ def prepare_emails(emails):
 
 def analyze_email_flooding(emails):
     """
-    Analyse a batch of emails.
-
-    A sender's volume is evaluated within a rolling time window.
-    Similarity is evaluated against other messages from that sender.
-
-    High volume alone does not automatically establish that email is spam.
+    Analyse a batch of emails using cached normalization and similarity.
+    Existing thresholds, scoring and classifications are preserved.
     """
-
     emails = prepare_emails(emails)
     by_sender = defaultdict(list)
 
     for email in emails:
+        email["_subject_norm"] = normalize_text(email["subject"])
+        email["_subject_check"] = normalize_subject(email["subject"])
+        email["_body_norm"] = normalize_text(email["body"])
         by_sender[email["sender_key"]].append(email)
+
+    similarity_cache = {}
+
+    def cached_similarity(a, b):
+        if not a or not b:
+            return 0.0
+
+        key = (a, b) if a <= b else (b, a)
+
+        if key not in similarity_cache:
+            if 2 * min(len(a), len(b)) / (len(a) + len(b)) < SIMILARITY_THRESHOLD:
+                similarity_cache[key] = 0.0
+            else:
+                similarity_cache[key] = SequenceMatcher(None, a, b).ratio()
+
+        return similarity_cache[key]
 
     results = {}
 
     for sender_key, messages in by_sender.items():
         messages.sort(key=lambda item: item["timestamp"])
+        window_start_index = 0
 
-        for current in messages:
+        for current_index, current in enumerate(messages):
             window_start = current["timestamp"] - timedelta(
                 minutes=TIME_WINDOW_MINUTES
             )
 
-            window_messages = [
-                message for message in messages
-                if window_start <= message["timestamp"] <= current["timestamp"]
-            ]
+            while (
+                window_start_index < current_index
+                and messages[window_start_index]["timestamp"] < window_start
+            ):
+                window_start_index += 1
 
-            similar_messages = []
+            similar_count = 0
 
-            for candidate in window_messages:
-                subject_score = similarity(
-                    current["subject"], candidate["subject"]
-                )
+            for candidate_index in range(window_start_index, current_index + 1):
+                candidate = messages[candidate_index]
 
-                body_score = similarity(
-                    current["body"], candidate["body"]
-                )
+                if candidate["id"] == current["id"]:
+                    similar_count += 1
+                    continue
 
-                # Similar subjects OR similar bodies can indicate repetition.
-                # Empty bodies are not considered similar.
                 same_subject = (
-                    bool(normalize_subject(current["subject"]))
-                    and subject_score >= SIMILARITY_THRESHOLD
+                    bool(current["_subject_check"])
+                    and cached_similarity(
+                        current["_subject_norm"],
+                        candidate["_subject_norm"],
+                    ) >= SIMILARITY_THRESHOLD
                 )
 
                 same_body = (
-                    bool(normalize_text(current["body"]))
-                    and body_score >= SIMILARITY_THRESHOLD
+                    bool(current["_body_norm"])
+                    and cached_similarity(
+                        current["_body_norm"],
+                        candidate["_body_norm"],
+                    ) >= SIMILARITY_THRESHOLD
                 )
 
-                if candidate["id"] == current["id"] or same_subject or same_body:
-                    similar_messages.append(candidate)
+                if same_subject or same_body:
+                    similar_count += 1
 
-            volume_count = len(window_messages)
-            repeated_count = len(similar_messages)
-
+            volume_count = current_index - window_start_index + 1
+            repeated_count = similar_count
             reasons = []
             risk_score = 0
 
@@ -191,7 +208,6 @@ def analyze_email_flooding(emails):
                 )
                 risk_score += 45
 
-            # Extra evidence when the sender sends many similar emails.
             if (
                 volume_count >= MIN_EMAILS_FROM_SENDER
                 and repeated_count >= MIN_SIMILAR_EMAILS
@@ -225,7 +241,6 @@ def analyze_email_flooding(emails):
             }
 
     return sorted(results.values(), key=lambda item: item["id"])
-
 
 # ---------------- REPORTING ----------------
 

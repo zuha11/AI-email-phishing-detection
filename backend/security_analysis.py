@@ -90,7 +90,7 @@ INBOX_SUBSCRIPTION_PLAN_RE = re.compile(
 )
 INBOX_SUBSCRIPTION_PROMO_DETAIL_RE = re.compile(
     r"\b(?:offer|offers|price|pricing|per\s+month|monthly|annual|yearly|save|discount|"
-    r"trial|upgrade|benefits?)\b|(?:\$|├óΓÇÜ┬╣|\b(?:INR|USD|EUR|GBP)\b)\s*\d",
+    r"trial|upgrade|benefits?)\b|(?:\$|â‚¹|\b(?:INR|USD|EUR|GBP)\b)\s*\d",
     re.I,
 )
 INBOX_PROMO_CTA_EXTRA_RE = re.compile(
@@ -105,8 +105,8 @@ INBOX_PROMO_CTA_EXTRA_RE = re.compile(
 )
 INBOX_STRONG_OFFER_RE = re.compile(
     r"\b(?:special\s+offer|limited[- ]time\s+(?:offer|deal)|exclusive\s+(?:deal|offer)|"
-    r"\d{1,2}%\s+off|save\s+\d{1,2}%|flat\s+(?:├óΓÇÜ┬╣|rs\.?|inr)\s*\d+|"
-    r"(?:├óΓÇÜ┬╣|rs\.?|inr)\s*\d+\s+off|cashback|discount\s+code|coupon(?:\s+code)?|"
+    r"\d{1,2}%\s+off|save\s+\d{1,2}%|flat\s+(?:â‚¹|rs\.?|inr)\s*\d+|"
+    r"(?:â‚¹|rs\.?|inr)\s*\d+\s+off|cashback|discount\s+code|coupon(?:\s+code)?|"
     r"promo(?:tion)?\s+code|voucher|flash\s+sale|mega\s+sale|daily\s+deal|"
     r"free\s+shipping|buy\s+one\s+get\s+one|bogo|offer\s+ends|sale\s+starts|"
     r"member[- ]only\s+price|members?\s+save|early[- ]access\s+sale|"
@@ -186,7 +186,7 @@ INBOX_ROUTINE_PURPOSE_DETAIL_RE = re.compile(
     r"\s*[:#-]?\s*(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,}\b|"
     r"\b(?:reference|confirmation|tracking|awb|pnr)\s*(?:id|number|no\.?|#)?\s*[:#-]?\s*"
     r"(?=[A-Z0-9-]*\d)[A-Z0-9-]{4,}\b|"
-    r"\b(?:amount|total|balance)\s*(?:is|:|=|of)?\s*(?:INR|USD|EUR|GBP|Rs\.?|\$|├óΓÇÜ┬╣)?\s*\d[\d,]*(?:\.\d{2})?\b|"
+    r"\b(?:amount|total|balance)\s*(?:is|:|=|of)?\s*(?:INR|USD|EUR|GBP|Rs\.?|\$|â‚¹)?\s*\d[\d,]*(?:\.\d{2})?\b|"
     r"\b(?:billing\s+period|statement\s+period|due\s+date|delivery\s+date|departure|arrival|itinerary)\b",
     re.I,
 )
@@ -232,14 +232,14 @@ INBOX_BILL_DETAIL_RE = re.compile(
     r"(?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{3,}\b|"
     r"\b(?:billing\s+period|for\s+the\s+period|due\s+date|pay\s+by)\b|"
     r"\b(?:amount|total|net\s+pay|gross\s+pay)\s*(?:due|paid|credited|is|of|:|=)?\s*"
-    r"(?:INR|USD|EUR|GBP|Rs\.?|├óΓÇÜ┬╣|\$)?\s*\d[\d,]*(?:\.\d{2})?\b|"
+    r"(?:INR|USD|EUR|GBP|Rs\.?|â‚¹|\$)?\s*\d[\d,]*(?:\.\d{2})?\b|"
     r"\b(?:account|a/c)\s+(?:ending|xx|\*{2})\s*\d{2,}\b", re.I
 )
 INBOX_ACADEMIC_SUBJECT_RE = re.compile(
     r"\b(?:exam(?:ination)?(?:\s+(?:timetable|schedule|result|notice|duty|assignment))?|"
     r"admit\s+card|hall\s+ticket|institutional\s+circular|university\s+circular|"
     r"internal\s+assessment|attendance\s+(?:notice|update|report)|invigilation\s+(?:duty|assignment)|"
-    r"course\s+(?:registration|completion|assignment|notice)|marks\s+(?:card| ├á┬▓┬¬├á┬│┬ì├á┬▓┬░├á┬▓ΓÇó├á┬▓┼╕|update|result)|"
+    r"course\s+(?:registration|completion|assignment|notice)|marks\s+(?:card| à²ªà³à²°à²•à²Ÿ|update|result)|"
     r"semester\s+(?:schedule|result|notice)|admission\s+(?:notice|update)|affiliation\s+(?:notice|update)|"
     r"examination\s+remuneration|internship\s+(?:update|interview)|interview\s+(?:schedule|invitation)|"
     r"job\s+offer|meeting\s+invitation)\b", re.I
@@ -272,7 +272,7 @@ INBOX_CORRESPONDENCE_RE = re.compile(
     r"thanks\s+for\s+(?:the\s+)?(?:update|information|document)|per\s+our\s+(?:call|conversation)|"
     r"following\s+our\s+(?:call|conversation|meeting)|you\s+asked\s+me|"
     r"attached\s+is\s+the\s+(?:draft|document|report)|our\s+meeting\s+is|"
-    r"i(?:'|├óΓé¼Γäó)ll\s+send\s+(?:you\s+)?(?:the\s+)?(?:draft|document|details)|"
+    r"i(?:'|â€™)ll\s+send\s+(?:you\s+)?(?:the\s+)?(?:draft|document|details)|"
     r"could\s+we\s+(?:meet|discuss|review)|let\s+me\s+know\s+what\s+works)\b", re.I
 )
 INBOX_CORRESPONDENCE_CONTEXT_RE = re.compile(
@@ -285,7 +285,7 @@ INBOX_REPLY_CONTENT_RE = re.compile(
     r"\b(?:thanks\s+for\s+(?:the\s+)?(?:update|details|document)|"
     r"as\s+discussed|per\s+our\s+(?:call|conversation)|"
     r"following\s+our\s+(?:call|meeting)|here\s+(?:is|are)\s+the\s+(?:draft|document|details)|"
-    r"i(?:'|├óΓé¼Γäó)ll\s+(?:send|share|review|update)|could\s+you\s+(?:review|confirm|send)|"
+    r"i(?:'|â€™)ll\s+(?:send|share|review|update)|could\s+you\s+(?:review|confirm|send)|"
     r"let\s+me\s+know\s+what\s+works|attached\s+is)\b", re.I
 )
 INBOX_DELIVERED_CODE_RE = re.compile(
@@ -2979,7 +2979,7 @@ def classify_email(evidence: dict) -> dict:
         text, re.I,
     ))
     collaboration_action = bool(re.search(
-        r"\b(?:thanks\s+for\s+sharing|attached\s+is|i(?:'|├óΓé¼Γäó)ll\s+(?:send|share|review|update)|"
+        r"\b(?:thanks\s+for\s+sharing|attached\s+is|i(?:'|â€™)ll\s+(?:send|share|review|update)|"
         r"i\s+will\s+(?:send|share|review|update)|please\s+review|we\s+discussed|"
         r"let\s+me\s+know|scheduled|assigned|due\s+(?:on|by))\b",
         text, re.I,
@@ -3741,7 +3741,7 @@ def analyze_email(
         sender_points += 12
 
     # Treat credential requests as strong evidence only when paired with
-    # coercive pressure; isolated words like ├óΓé¼┼ôurgent├óΓé¼┬¥ do not raise risk.
+    # coercive pressure; isolated words like â€œurgentâ€ do not raise risk.
     lower_content = (subject + " " + visible_body).casefold()
     credential_request = _has_credential_disclosure_request(lower_content)
     coercive_context = re.search(
@@ -4013,3 +4013,5 @@ def analyze_email(
         "model_errors": {k: v for k, v in {"phishing": phishing_error, "spam": spam_error,
                                              "categorization": category_result.get("error")}.items() if v},
     }
+
+

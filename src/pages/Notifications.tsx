@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from "react";
-import { API_BASE } from "../api";
 import {
   AlertTriangle,
   ShieldAlert,
@@ -75,102 +74,64 @@ export default function Notifications({
   }, [storageKey]);
 
 
-  // POC6: check the current inbox for HIGH and MEDIUM flooding alerts.
+  // Reuse saved POC6 results instead of rescanning the inbox on every visit.
   useEffect(() => {
-    let cancelled = false;
+    if (!userId) {
+      setFloodingResults([]);
+      setFloodingError("");
+      return;
+    }
 
-    const runPOC6 = async () => {
-      if (!userId || emails.length === 0) {
-        setFloodingResults([]);
-        setFloodingError("");
-        return;
-      }
+    try {
+      const raw = localStorage.getItem(
+        `smartmail_poc6_results_user_${userId}`
+      );
+      const saved = raw ? JSON.parse(raw) : null;
+      const cachedThreats = Array.isArray(saved?.threats)
+        ? saved.threats
+        : [];
 
-      try {
-        setFloodingError("");
+      const results: NotificationItem[] = cachedThreats.flatMap(
+        (threat: any) => {
+          if (String(threat.type || "").toUpperCase() !== "FLOODING") {
+            return [];
+          }
 
-        const validEmails = emails.flatMap((email) => {
-          const parsed = new Date(email.time);
-          if (!email.sender || Number.isNaN(parsed.getTime())) return [];
+          const originalEmail = emails.find((email) => {
+            const idMatches =
+              threat.emailId != null &&
+              String(email.id) === String(threat.emailId);
 
-          return [{
-            id: String(email.id),
-            sender: email.sender,
-            subject: email.subject || "",
-            body: email.body || email.preview || "",
-            timestamp: parsed.toISOString(),
-          }];
-        });
+            const sender = String(email.sender || "").toLowerCase();
+            const threatSender = String(threat.email || threat.sender || "").toLowerCase();
 
-        const results: NotificationItem[] = [];
-
-        for (let start = 0; start < validEmails.length; start += 500) {
-          const batch = validEmails.slice(start, start + 500);
-
-          const response = await fetch(`${API_BASE}/api/poc6/detect`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ emails: batch }),
+            return idMatches || (threatSender !== "" && sender === threatSender);
           });
 
-          const data = await response.json();
+          if (!originalEmail) return [];
 
-          if (!response.ok || data.success === false) {
-            throw new Error(
-              data.error || data.message || `POC6 request failed (${response.status})`
-            );
-          }
+          const risk = String(threat.riskLevel || "").toUpperCase();
+          if (risk !== "HIGH" && risk !== "MEDIUM") return [];
 
-          if (!Array.isArray(data.results)) continue;
-
-          for (const result of data.results) {
-            const risk = String(result.risk_level || "").toUpperCase();
-            if (risk !== "HIGH" && risk !== "MEDIUM") continue;
-
-            const emailId = String(result.id ?? "");
-            const originalEmail = emails.find(
-              (email) => String(email.id) === emailId
-            );
-
-            if (!originalEmail) continue;
-
-            const reasons = Array.isArray(result.reasons)
-              ? result.reasons.join(" ? ")
-              : String(result.reasons || "Repeated email activity detected.");
-
-            results.push({
-              id: `${emailId}:flooding`,
-              email: originalEmail,
-              title: "Email flooding detected",
-              description:
-                `${result.classification || "Possible email flooding"} ? ` +
-                `${reasons} Risk score: ${result.risk_score ?? "N/A"}/100.`,
-              priority: risk === "HIGH" ? "High" : "Medium",
-              kind: "flooding",
-            });
-          }
+          return [{
+            id: `${String(threat.emailId ?? threat.id)}:flooding`,
+            email: originalEmail,
+            title: "Email flooding detected",
+            description: `${threat.reason || "Repeated email activity detected."} Risk score: ${threat.riskScore ?? "N/A"}/100.`,
+            priority: risk === "HIGH" ? "High" : "Medium",
+            kind: "flooding",
+          }];
         }
+      );
 
-        if (!cancelled) {
-          setFloodingResults(results);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setFloodingError(
-            err instanceof Error ? err.message : "POC6 flooding scan failed."
-          );
-          setFloodingResults([]);
-        }
-      }
-    };
-
-    void runPOC6();
-
-    return () => {
-      cancelled = true;
-    };
+      setFloodingResults(results);
+      setFloodingError("");
+    } catch (err) {
+      console.error("Could not load saved POC6 notifications:", err);
+      setFloodingResults([]);
+      setFloodingError("Could not load saved flooding alerts.");
+    }
   }, [emails, userId]);
-
   const notifications = useMemo<NotificationItem[]>(() => {
     return emails.flatMap((email) => {
       const items: NotificationItem[] = [];
@@ -180,7 +141,7 @@ export default function Notifications({
           id: `${email.id}:phishing`,
           email,
           title: "Phishing email detected",
-          description: `${email.sender} ΓÇö ${email.subject}`,
+          description: `${email.sender} â€” ${email.subject}`,
           priority: "High",
           kind: "phishing",
         });
@@ -190,11 +151,11 @@ export default function Notifications({
         items.push({
           id: `${email.id}:review`,
           email,
-          title: "Suspicious email ΓÇö Review required",
+          title: "Suspicious email â€” Review required",
           description:
             email.reviewReasons?.length
-              ? email.reviewReasons.join(" ΓÇó ")
-              : `${email.sender} ΓÇö ${email.subject}`,
+              ? email.reviewReasons.join(" â€¢ ")
+              : `${email.sender} â€” ${email.subject}`,
           priority: "Medium",
           kind: "review",
         });
@@ -205,7 +166,7 @@ export default function Notifications({
           id: `${email.id}:spam`,
           email,
           title: "Spam detected",
-          description: `${email.sender} ΓÇö ${email.subject}`,
+          description: `${email.sender} â€” ${email.subject}`,
           priority: "Low",
           kind: "spam",
         });
@@ -559,3 +520,5 @@ export default function Notifications({
     </section>
   );
 }
+
+

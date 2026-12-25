@@ -1,4 +1,4 @@
-
+﻿
 /* =========================================
    GLOBAL
    ========================================= */
@@ -15,6 +15,9 @@
    ========================================= */
 
 .sidebar {
+  position: relative;
+  z-index: 1000;
+  flex-shrink: 0;
   width: 250px;
   min-width: 250px;
   min-height: 100vh;
@@ -65,12 +68,16 @@
 }
 
 .sidebar-nav {
+  position: relative;
+  z-index: 1001;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .nav-item {
+  position: relative;
+  pointer-events: auto;
   min-height: 44px;
   padding: 0 13px;
   display: flex;
@@ -2721,3 +2728,20 @@ html[data-theme="dark"] .inbox-status {
 /* Final Spam Phishing chart and search readability */
 #root svg text{font-size:13px!important;}
 #root .sp-search-input{font-size:14px!important;}
+
+html[data-theme='dark'] .ai-engine-card > div { background: #30204F !important; border-color: transparent !important; color: #ffffff !important; }
+
+
+
+
+/* Uniform dark purple across the entire AI Engine card */
+html[data-theme='dark'] .ai-engine-card,
+html[data-theme='dark'] .ai-engine-card > div {
+  background: #30204F !important;
+  border-color: #30204F !important;
+  color: #ffffff !important;
+}
+
+html[data-theme='dark'] .ai-engine-card, html[data-theme='dark'] .ai-engine-card > div { background: #30204F !important; background-image: none !important; border-color: #30204F !important; color: #ffffff !important; }
+
+html[data-theme='dark'] body #root .ai-engine-card, html[data-theme='dark'] body #root .ai-engine-card > div { background: #241044 !important; background-image: none !important; border-color: #241044 !important; color: #ffffff !important; }

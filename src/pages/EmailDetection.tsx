@@ -1,5 +1,5 @@
 import { API_BASE } from "../api";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -41,7 +41,7 @@ const SAMPLE_EMAIL: EmailItem = {
   id: "sample-email",
   sender: "SBI Net Banking",
   address: "noreply@sbi-secure-alerts.xyz",
-  subject: "URGENT: Your account has been suspended ├óΓé¼ΓÇ¥ Verify immediately",
+  subject: "URGENT: Your account has been suspended Ã¢â‚¬â€ Verify immediately",
   body: `Dear Customer,
 
 We have detected suspicious activity on your SBI account. Your account has been temporarily suspended for security reasons.
@@ -236,6 +236,55 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
     [emails, selectedEmailId]
   );
 
+  const fullBodyPromisesRef = useRef<Map<string, Promise<string>>>(new Map());
+
+  const getFullEmailBody = (emailId: string): Promise<string> => {
+    const existing = fullBodyPromisesRef.current.get(emailId);
+    if (existing) return existing;
+
+    const request = (async () => {
+      const response = await fetch(
+        `${EMAILS_URL}/${encodeURIComponent(emailId)}`,
+        {
+          method: "GET",
+          headers: { Accept: "application/json" },
+          credentials: "include",
+        }
+      );
+
+      const payload: any = await response.json().catch(() => ({}));
+
+      if (!response.ok || payload?.success === false) {
+        throw new Error(
+          payload?.error ||
+          payload?.message ||
+          `Could not retrieve complete email (HTTP ${response.status}).`
+        );
+      }
+
+      const fullEmail = payload?.email ?? payload?.data?.email;
+      const body = String(
+        fullEmail?.bodyText ?? fullEmail?.body_text ?? ""
+      ).trim();
+
+      if (!body) {
+        throw new Error(
+          "Complete email body unavailable. Preview was not used for classification."
+        );
+      }
+
+      return body;
+    })();
+
+    fullBodyPromisesRef.current.set(emailId, request);
+    void request.catch(() => fullBodyPromisesRef.current.delete(emailId));
+    return request;
+  };
+
+  useEffect(() => {
+    if (selectedEmail.id === "sample-email") return;
+    void getFullEmailBody(selectedEmail.id).catch(() => {});
+  }, [selectedEmail.id]);
   useEffect(() => {
     let cancelled = false;
 
@@ -306,38 +355,8 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
       let scanSubject = selectedEmail.subject;
       let scanSender = selectedEmail.address || selectedEmail.sender;
 
-      // Retrieve the complete Gmail message before classification.
       if (selectedEmail.id !== "sample-email") {
-        const bodyResponse = await fetch(
-          `${EMAILS_URL}/${encodeURIComponent(selectedEmail.id)}`,
-          {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            credentials: "include",
-          }
-        );
-
-        const bodyPayload: any = await bodyResponse.json().catch(() => ({}));
-
-        if (!bodyResponse.ok || bodyPayload?.success === false) {
-          throw new Error(
-            bodyPayload?.error ||
-              bodyPayload?.message ||
-              `Could not retrieve complete email (HTTP ${bodyResponse.status}).`
-          );
-        }
-
-        const fullEmail = bodyPayload?.email ?? bodyPayload?.data?.email;
-
-        scanBody = String(
-          fullEmail?.bodyText ?? fullEmail?.body_text ?? ""
-        ).trim();
-
-        if (!scanBody) {
-          throw new Error(
-            "Complete email body unavailable. Preview was not used for classification."
-          );
-        }
+        scanBody = await getFullEmailBody(selectedEmail.id);
       }
       const response = await fetch(SCAN_URL, {
         method: "POST",
@@ -1001,13 +1020,13 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
         <h1 className="detection-heading">Email Detection</h1>
 
         <p className="detection-description">
-          Review emails retrieved from Gmail and scan them using the PhishShield AI detection engine.
+          
         </p>
 
         {emails.length > 0 && (
           <div className="detection-email-picker">
             <label htmlFor="detection-email-select">
-              Choose an email from your Gmail inbox
+              
             </label>
 
             <select
@@ -1021,7 +1040,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
             >
               {emails.map((email) => (
                 <option key={email.id} value={email.id}>
-                  {email.subject} ├óΓé¼ΓÇ¥ {email.address || email.sender}
+                  {email.subject} Ã¢â‚¬â€ {email.address || email.sender}
                 </option>
               ))}
             </select>
@@ -1030,7 +1049,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
 
         {emailLoading && (
           <p className="detection-status info" role="status">
-            Connecting to POC 1 and loading your Gmail emails├óΓé¼┬ª
+            Connecting to POC 1 and loading your Gmail emailsÃ¢â‚¬Â¦
           </p>
         )}
 
@@ -1042,7 +1061,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
 
         {scanLoading && (
           <p className="detection-loading" role="status">
-            PhishShield AI is analyzing the selected email├óΓé¼┬ª
+            PhishShield AI is analyzing the selected emailÃ¢â‚¬Â¦
           </p>
         )}
 
@@ -1151,7 +1170,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
                 aria-busy={scanLoading}
               >
                 {scanLoading
-                  ? "Scanning├óΓé¼┬ª"
+                  ? "ScanningÃ¢â‚¬Â¦"
                   : "Scan Email Manually"}
               </button>
 
@@ -1175,7 +1194,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
                   aria-busy={scanLoading}
                 >
                   <ShieldCheck size={18} />
-                  {scanLoading ? "Checking├óΓé¼┬ª" : "Check Email"}
+                  {scanLoading ? "CheckingÃ¢â‚¬Â¦" : "Check Email"}
                   <LinkIcon size={15} />
                 </button>
               </div>
@@ -1229,3 +1248,14 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
 }
 
 export default EmailDetection;
+
+
+
+
+
+
+
+
+
+
+

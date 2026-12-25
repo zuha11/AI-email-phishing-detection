@@ -370,6 +370,7 @@ export default function Inbox({
   }, [filteredEmails, search]);
 
   const [selectedEmailIds, setSelectedEmailIds] = useState<string[]>([]);
+  const [renderLimit, setRenderLimit] = useState(50);
 
   const allVisibleSelected =
     visibleEmails.length > 0 &&
@@ -654,7 +655,6 @@ export default function Inbox({
           <span>{`Gmail connection error: ${error}`}</span>
         ) : (
           <span>
-            Connected to Gmail ΓÇö showing shared emails and saved classifications.
           </span>
         )}
       </div>
@@ -688,7 +688,7 @@ export default function Inbox({
             >
               <SlidersHorizontal size={16} />
               Filter
-              <span>Γîä</span>
+              <span>âŒ„</span>
             </button>
 
             {filterOpen && (
@@ -743,7 +743,7 @@ export default function Inbox({
                     folder === "Bin" ? "Bin is empty" :
                     folder === "Starred" ? "No starred emails" :
                     emailFilter === "Spam" ? "No spam emails found" :
-
+                    
                     emailFilter === "Unclassified" ? "No unclassified emails" :
                     "No emails found"}
                 </h2>
@@ -751,10 +751,11 @@ export default function Inbox({
             )}
           </div>
         ) : (
-          visibleEmails.map((email) => (
+          visibleEmails.slice(0, renderLimit).map((email) => (
             <article
               className={email.unread ? "inbox-email unread" : "inbox-email"}
               key={email.id}
+              style={{ contentVisibility: "auto", containIntrinsicSize: "0 88px" }}
               onClick={() => {
                 if (folder === "Drafts") {
                   const draft = drafts.find((item) => item.id === email.id);
@@ -789,7 +790,7 @@ export default function Inbox({
 
               <div className="inbox-message">
                 <strong>{email.subject}</strong>
-                <span> ΓÇö {email.preview}</span>
+                <span> â€” {email.preview}</span>
               </div>
 
               {folder === "Drafts" ? (
@@ -874,12 +875,28 @@ export default function Inbox({
             </article>
           ))
         )}
+        {visibleEmails.length > renderLimit && (
+          <button type="button" onClick={() => setRenderLimit((current) => current + 50)}>Load 50 more</button>
+        )}
       </div>
 
       <div className="inbox-footer">
-        Showing {visibleEmails.length} of {filteredEmails.length} emails
+        Showing {Math.min(renderLimit, visibleEmails.length)} of {filteredEmails.length} emails
       </div>
 
     </section>
   );
 }
+
+
+
+
+
+
+
+
+
+
+
+
+

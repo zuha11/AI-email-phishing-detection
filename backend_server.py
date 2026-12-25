@@ -4,6 +4,7 @@ import re
 import json
 import uuid
 import sqlite3
+import threading
 import logging
 import smtplib
 
@@ -24,6 +25,9 @@ from poc1_email_status import (
     fetch_email_bodies_by_uid,
 )
 from email_flooding_poc import analyze_email_flooding
+from src.pages.poc7_flooding_candidate4_20261223.candidate_impl import (
+    analyze_email_flooding as analyze_email_flooding_poc7,
+)
 from poc3_transaction_review import review_transaction_email
 from backend.security_analysis import analyze_email
 from auth_api import init_auth, get_current_user
@@ -33,6 +37,13 @@ from gmail_oauth import (
     fetch_read_unread_emails_for_user,
     fetch_email_content_for_user,
     fetch_email_bodies_for_user,
+)
+
+from src.pages.poc4_12_category_candidate_20261225.integration_adapter import (
+    categorize_email as categorize_poc4_hybrid,
+)
+from src.pages.poc4_12_category_candidate_20261225.candidate_impl import (
+    load_model_c_artifact,
 )
 
 
@@ -61,7 +72,9 @@ CORS(
         r"/api/*": {
             "origins": [
                 "https://localhost:5173",
+                "https://localhost:5174",
                 "https://127.0.0.1:5173",
+                "https://127.0.0.1:5174",
                 "https://localhost:5175",
                 "https://127.0.0.1:5175",
             ],
@@ -109,9 +122,10 @@ phishing_bundle = None
 poc3_candidate_bundle = None
 categorization_bundle = None
 
-poc4_cache = {
-    "emails": None,
-}
+_POC4_CACHE = {}
+_POC4_REFRESHING = set()
+_POC4_REFRESH_ERRORS = {}
+_POC4_CACHE_LOCK = threading.RLock()
 
 
 # ---------------------------------------------------------
@@ -159,6 +173,14 @@ def load_model(path):
 phishing_bundle = load_model(PHISHING_MODEL_PATH)
 poc3_candidate_bundle = load_model(POC3_CANDIDATE_MODEL_PATH)
 categorization_bundle = load_model(CATEGORIZATION_MODEL_PATH)
+
+poc4_hybrid_loaded = False
+try:
+    load_model_c_artifact()
+    poc4_hybrid_loaded = True
+    logger.info("POC4: Twelve-category Model C hybrid classifier loaded.")
+except Exception:
+    logger.exception("POC4: Twelve-category Model C classifier unavailable.")
 
 if isinstance(poc3_candidate_bundle, dict):
     logger.info(
@@ -1028,7 +1050,7 @@ def health():
         "backend": "running",
         "poc2_model_loaded": poc2_model_loaded,
         "poc3_model_loaded": phishing_bundle is not None,
-        "poc4_model_loaded": categorization_bundle is not None,
+        "poc4_model_loaded": poc4_hybrid_loaded,
         "poc6_available": callable(analyze_email_flooding),
     })
 
@@ -1629,143 +1651,18 @@ def detect_phishing():
 # ---------------------------------------------------------
 
 def categorize_with_bundle(subject, body):
-    bundle = categorization_bundle
-
-    if not isinstance(bundle, dict):
-        raise ValueError(
-            "POC4 model bundle must be a dictionary."
+    if not poc4_hybrid_loaded:
+        raise RuntimeError(
+            "The twelve-category POC4 Model C classifier is unavailable."
         )
 
-    model = bundle.get("model")
-    word_vectorizer = bundle.get("word_vectorizer")
-    char_vectorizer = bundle.get("char_vectorizer")
-    categories = bundle.get("categories", [])
-
-    if (
-        model is None
-        or word_vectorizer is None
-        or char_vectorizer is None
-    ):
-        raise ValueError(
-            "POC4 bundle is missing model/vectorizer components."
-        )
-
-    if isinstance(categories, np.ndarray):
-        categories = categories.tolist()
-
-    categories = [str(category) for category in categories]
-
-    if not categories:
-        raise ValueError(
-            "POC4 bundle contains no category names."
-        )
-
-    subject = clean_text(subject)
-    body = clean_text(body)
-
-    combined_text = ((subject + " ") * 5 + body).strip()
-
-    word_features = word_vectorizer.transform([combined_text])
-    char_features = char_vectorizer.transform([combined_text])
-
-    features = hstack([word_features, char_features])
-
-    prediction = np.asarray(model.predict(features))
-
-    if (
-        prediction.ndim == 2
-        and prediction.shape[1] == len(categories)
-    ):
-        predicted_values = prediction[0]
-
-        active_indices = [
-            i for i, value in enumerate(predicted_values)
-            if value == 1
-            or str(value).strip().lower() in {"true", "yes"}
-        ]
-
-        decision_scores = None
-
-        if hasattr(model, "decision_function"):
-            try:
-                raw_scores = np.asarray(
-                    model.decision_function(features)
-                )
-
-                if (
-                    raw_scores.ndim == 2
-                    and raw_scores.shape[1] == len(categories)
-                ):
-                    decision_scores = raw_scores[0]
-
-            except Exception:
-                logger.warning(
-                    "Could not calculate POC4 decision scores"
-                )
-
-        if active_indices:
-            if decision_scores is not None:
-                primary_index = max(
-                    active_indices,
-                    key=lambda i: decision_scores[i],
-                )
-            else:
-                primary_index = active_indices[0]
-
-            secondary_indices = [
-                i for i in active_indices
-                if i != primary_index
-            ]
-
-        else:
-            if decision_scores is None:
-                raise ValueError(
-                    "No categories were predicted and the model "
-                    "does not provide decision scores."
-                )
-
-            primary_index = int(np.argmax(decision_scores))
-
-            secondary_indices = [
-                int(i)
-                for i in np.argsort(decision_scores)[::-1]
-                if int(i) != primary_index
-            ][:2]
-
-        primary_category = categories[primary_index]
-
-        secondary_categories = [
-            categories[i] for i in secondary_indices[:2]
-        ]
-
-    else:
-        raw_prediction = prediction.reshape(-1)[0]
-        primary_category = str(raw_prediction)
-
-        if primary_category not in categories:
-            try:
-                category_index = int(raw_prediction)
-
-                if 0 <= category_index < len(categories):
-                    primary_category = categories[category_index]
-
-            except (TypeError, ValueError):
-                pass
-
-        secondary_categories = []
-
-    return {
-        "primary_category": primary_category,
-        "secondary_categories": secondary_categories,
-        "all_categories": categories,
-        "scores": {},
-    }
+    return categorize_poc4_hybrid(subject, body)
 
 
 @app.route("/api/poc4/categorize", methods=["POST"])
 def categorize_one_email():
     try:
-        if categorization_bundle is None:
+        if not poc4_hybrid_loaded:
             return error_response(
                 "Email categorization model could not be loaded.",
                 503,
@@ -1807,6 +1704,213 @@ def categorize_one_email():
 # POC 4 - CATEGORIZE THE SAME LIVE GMAIL INBOX AS POC 1
 # ---------------------------------------------------------
 
+def _build_poc4_emails(user_id):
+    if not poc4_hybrid_loaded:
+        raise RuntimeError("Email categorization model could not be loaded.")
+
+    live_emails = fetch_read_unread_emails_for_user(user_id)
+
+    if not isinstance(live_emails, list):
+        raise RuntimeError("Gmail retrieval returned an invalid email list.")
+
+    unique_emails = []
+    used_ids = set()
+
+    for item in live_emails:
+        if not isinstance(item, dict):
+            continue
+
+        email_id = str(item.get("id") or item.get("email_id") or "").strip()
+
+        if not email_id or email_id in used_ids:
+            continue
+
+        used_ids.add(email_id)
+        unique_emails.append((email_id, item))
+
+    body_results = {}
+    email_ids = [email_id for email_id, _ in unique_emails]
+
+    for offset in range(0, len(email_ids), 200):
+        try:
+            batch_results = fetch_email_bodies_for_user(
+                user_id,
+                email_ids[offset:offset + 200],
+            )
+            if isinstance(batch_results, dict):
+                body_results.update(batch_results)
+        except Exception:
+            logger.exception(
+                "POC4: Full-body batch unavailable for user %s.",
+                user_id,
+            )
+
+    emails = []
+
+    for email_id, item in unique_emails:
+        sender_address = str(item.get("address") or "").strip()
+        sender_name = str(item.get("sender") or "").strip()
+        subject = str(item.get("subject") or "(No subject)")
+        preview = str(item.get("preview") or "")
+
+        body_record = body_results.get(email_id, {})
+        if not isinstance(body_record, dict):
+            body_record = {}
+
+        full_body = str(
+            body_record.get("bodyText")
+            or body_record.get("body")
+            or body_record.get("text")
+            or body_record.get("plainText")
+            or body_record.get("content")
+            or ""
+        ).strip()
+
+        classification_body = full_body or preview
+
+        read_status = str(
+            item.get("readStatus")
+            or item.get("read_status")
+            or ("Unread" if item.get("unread") else "Read")
+        )
+
+        email_data = {
+            "id": email_id,
+            "email_id": email_id,
+            "sender": sender_address or sender_name or "Unknown sender",
+            "sender_name": sender_name,
+            "address": sender_address,
+            "subject": subject,
+            "preview": preview,
+            "time": str(item.get("time") or ""),
+            "read_status": read_status,
+            "unread": bool(
+                item.get("unread", read_status.lower() == "unread")
+            ),
+        }
+
+        email_data.update(
+            categorize_with_bundle(subject, classification_body)
+        )
+        emails.append(email_data)
+
+    return emails
+
+
+def _refresh_poc4_cache(user_id):
+    user_id = str(user_id)
+
+    try:
+        emails = _build_poc4_emails(user_id)
+        updated_at = datetime.now(timezone.utc).isoformat()
+
+        with _POC4_CACHE_LOCK:
+            _POC4_CACHE[user_id] = {
+                "emails": emails,
+                "updated_at": updated_at,
+            }
+            _POC4_REFRESH_ERRORS.pop(user_id, None)
+
+        logger.info(
+            "POC4: Background refresh cached %s emails for user %s.",
+            len(emails),
+            user_id,
+        )
+
+    except Exception as exc:
+        with _POC4_CACHE_LOCK:
+            _POC4_REFRESH_ERRORS[user_id] = str(exc)
+
+        logger.exception(
+            "POC4 background refresh failed for user %s.",
+            user_id,
+        )
+
+    finally:
+        with _POC4_CACHE_LOCK:
+            _POC4_REFRESHING.discard(user_id)
+
+
+def _start_poc4_background_refresh(user_id):
+    user_id = str(user_id)
+
+    with _POC4_CACHE_LOCK:
+        if user_id in _POC4_REFRESHING:
+            return
+
+        _POC4_REFRESHING.add(user_id)
+        _POC4_REFRESH_ERRORS.pop(user_id, None)
+
+    try:
+        thread = threading.Thread(
+            target=_refresh_poc4_cache,
+            args=(user_id,),
+            daemon=True,
+        )
+        thread.start()
+
+    except Exception as exc:
+        with _POC4_CACHE_LOCK:
+            _POC4_REFRESHING.discard(user_id)
+            _POC4_REFRESH_ERRORS[user_id] = str(exc)
+
+        logger.exception(
+            "Could not start POC4 refresh for user %s.",
+            user_id,
+        )
+
+
+@app.route("/api/poc4/categorize-inbox/status", methods=["GET"])
+def poc4_categorization_status():
+    user_id = authenticated_mail_user()
+
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+
+    user_id = str(user_id)
+
+    with _POC4_CACHE_LOCK:
+        refreshing = user_id in _POC4_REFRESHING
+        refresh_error = _POC4_REFRESH_ERRORS.get(user_id)
+        cached = _POC4_CACHE.get(user_id)
+
+    if refreshing:
+        return jsonify({
+            "success": True,
+            "status": "processing",
+            "processing": True,
+        }), 202
+
+    if refresh_error:
+        return jsonify({
+            "success": False,
+            "status": "failed",
+            "processing": False,
+            "error": refresh_error,
+        }), 503
+
+    if cached is not None:
+        return jsonify({
+            "success": True,
+            "status": "completed",
+            "processing": False,
+            "poc": 4,
+            "source": "live_gmail_oauth",
+            "count": len(cached["emails"]),
+            "cached": False,
+            "updated_at": cached["updated_at"],
+            "emails": cached["emails"],
+        })
+
+    _start_poc4_background_refresh(user_id)
+
+    return jsonify({
+        "success": True,
+        "status": "processing",
+        "processing": True,
+    }), 202
+
+
 @app.route("/api/poc4/categorize-inbox", methods=["GET"])
 def categorize_gmail_inbox():
     user_id = authenticated_mail_user()
@@ -1814,128 +1918,56 @@ def categorize_gmail_inbox():
     if not user_id:
         return error_response("Please sign in to SmartMail.", 401)
 
+    user_id = str(user_id)
+
     try:
-        if categorization_bundle is None:
+        if not poc4_hybrid_loaded:
             return error_response(
                 "Email categorization model could not be loaded.",
                 503,
             )
 
-        live_emails = fetch_read_unread_emails_for_user(user_id)
+        force_refresh = request.args.get("refresh", "").lower() == "true"
 
-        if not isinstance(live_emails, list):
-            raise RuntimeError("Gmail retrieval returned an invalid email list.")
+        if force_refresh:
+            _start_poc4_background_refresh(user_id)
 
-        unique_emails = []
-        used_ids = set()
+            return jsonify({
+                "success": True,
+                "status": "processing",
+                "processing": True,
+            }), 202
 
-        for item in live_emails:
-            if not isinstance(item, dict):
-                continue
+        with _POC4_CACHE_LOCK:
+            cached = _POC4_CACHE.get(user_id)
 
-            email_id = str(
-                item.get("id") or item.get("email_id") or ""
-            ).strip()
+        if cached is not None:
+            _start_poc4_background_refresh(user_id)
 
-            if not email_id or email_id in used_ids:
-                continue
+            return jsonify({
+                "success": True,
+                "status": "completed",
+                "processing": False,
+                "poc": 4,
+                "source": "live_gmail_oauth",
+                "count": len(cached["emails"]),
+                "cached": True,
+                "updated_at": cached["updated_at"],
+                "emails": cached["emails"],
+            })
 
-            used_ids.add(email_id)
-            unique_emails.append((email_id, item))
-
-        body_results = {}
-        email_ids = [email_id for email_id, _ in unique_emails]
-
-        for offset in range(0, len(email_ids), 200):
-            batch_ids = email_ids[offset:offset + 200]
-
-            try:
-                batch_results = fetch_email_bodies_for_user(
-                    user_id,
-                    batch_ids,
-                )
-                if isinstance(batch_results, dict):
-                    body_results.update(batch_results)
-            except Exception:
-                logger.exception(
-                    "POC4: Full-body batch unavailable for user %s.",
-                    user_id,
-                )
-
-        emails = []
-
-        for email_id, item in unique_emails:
-            sender_address = str(item.get("address") or "").strip()
-            sender_name = str(item.get("sender") or "").strip()
-            subject = str(item.get("subject") or "(No subject)")
-            preview = str(item.get("preview") or "")
-
-            body_record = body_results.get(email_id, {})
-            if not isinstance(body_record, dict):
-                body_record = {}
-
-            full_body = str(
-                body_record.get("bodyText")
-                or body_record.get("body")
-                or body_record.get("text")
-                or body_record.get("plainText")
-                or body_record.get("content")
-                or ""
-            ).strip()
-
-            classification_body = full_body or preview
-
-            read_status = str(
-                item.get("readStatus")
-                or item.get("read_status")
-                or ("Unread" if item.get("unread") else "Read")
-            )
-
-            email_data = {
-                "id": email_id,
-                "email_id": email_id,
-                "sender": sender_address or sender_name or "Unknown sender",
-                "sender_name": sender_name,
-                "address": sender_address,
-                "subject": subject,
-                "preview": preview,
-                "time": str(item.get("time") or ""),
-                "read_status": read_status,
-                "unread": bool(
-                    item.get(
-                        "unread",
-                        read_status.lower() == "unread"
-                    )
-                ),
-            }
-
-            result = categorize_with_bundle(
-                subject,
-                classification_body,
-            )
-
-            email_data.update(result)
-            emails.append(email_data)
-
-        logger.info(
-            "POC4: Categorized %s live Gmail emails for user %s.",
-            len(emails),
-            user_id,
-        )
+        _start_poc4_background_refresh(user_id)
 
         return jsonify({
             "success": True,
-            "poc": 4,
-            "source": "live_gmail_oauth",
-            "count": len(emails),
-            "cached": False,
-            "emails": emails,
-        })
+            "status": "processing",
+            "processing": True,
+        }), 202
 
     except Exception:
         logger.exception("POC4 live inbox categorization failed")
         return error_response(
-            "Could not categorize live Gmail inbox emails.",
+            "Could not start live Gmail inbox categorization.",
             503,
         )
 
@@ -1961,9 +1993,9 @@ def detect_email_flooding():
                 400,
             )
 
-        if len(emails) > 500:
+        if len(emails) > 2000:
             return error_response(
-                "A maximum of 500 email records can be analysed per request.",
+                "A maximum of 2000 email records can be analysed per request.",
                 400,
             )
 
@@ -2033,6 +2065,220 @@ def detect_email_flooding():
         )
 
 
+
+# ---------------------------------------------------------
+# POC 7 - INDEPENDENT EMAIL FLOODING ANALYSIS
+# ---------------------------------------------------------
+
+POC7_JOBS = {}
+POC7_JOBS_LOCK = threading.Lock()
+
+def _poc7_background_worker(user_id, job_id):
+    try:
+        live_emails = fetch_read_unread_emails_for_user(user_id)
+
+        if not isinstance(live_emails, list):
+            raise ValueError("Gmail returned an invalid inbox.")
+
+        unique_emails = []
+        seen_ids = set()
+        duplicate_ids = []
+
+        for item in live_emails:
+            if not isinstance(item, dict):
+                continue
+
+            email_id = str(item.get("id") or item.get("email_id") or "").strip()
+            if not email_id:
+                continue
+            if email_id in seen_ids:
+                duplicate_ids.append(email_id)
+                continue
+
+            seen_ids.add(email_id)
+            unique_emails.append((email_id, item))
+
+        email_ids = [email_id for email_id, _ in unique_emails]
+        body_results = {}
+        failed_body_ids = []
+
+        for offset in range(0, len(email_ids), 200):
+            batch_ids = email_ids[offset:offset + 200]
+            try:
+                batch = fetch_email_bodies_for_user(user_id, batch_ids)
+                if isinstance(batch, dict):
+                    body_results.update(batch)
+                else:
+                    failed_body_ids.extend(batch_ids)
+            except Exception:
+                logger.exception("POC7 body retrieval failed for user %s.", user_id)
+                failed_body_ids.extend(batch_ids)
+
+        failed_body_ids = list(dict.fromkeys(failed_body_ids))
+        analysis_emails = []
+        unavailable_ids = []
+        invalid_records = []
+        preview_only_ids = []
+
+        for email_id, item in unique_emails:
+            sender = str(
+                item.get("address") or item.get("sender") or item.get("sender_name") or ""
+            ).strip()
+
+            raw_time = str(item.get("time") or "").strip()
+
+            try:
+                if not raw_time:
+                    raise ValueError("Missing timestamp.")
+
+                normalized_time = raw_time[:-1] + "+00:00" if raw_time.endswith("Z") else raw_time
+                timestamp = datetime.fromisoformat(normalized_time)
+
+                if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                    raise ValueError("Timestamp has no timezone offset.")
+            except (ValueError, TypeError, OverflowError) as exc:
+                invalid_records.append({"id": email_id, "reason": str(exc)})
+                continue
+
+            if not sender:
+                invalid_records.append({"id": email_id, "reason": "Missing sender."})
+                continue
+
+            body_record = body_results.get(email_id, {})
+            if not isinstance(body_record, dict):
+                body_record = {}
+
+            body = str(
+                body_record.get("bodyText")
+                or body_record.get("body")
+                or body_record.get("text")
+                or body_record.get("plainText")
+                or body_record.get("content")
+                or ""
+            ).strip()
+
+            if not body:
+                body = str(item.get("preview") or "").strip()
+                if body:
+                    preview_only_ids.append(email_id)
+
+            if not body:
+                unavailable_ids.append(email_id)
+                continue
+
+            analysis_emails.append({
+                "id": email_id,
+                "sender": sender,
+                "subject": str(item.get("subject") or ""),
+                "body": body,
+                "timestamp": timestamp,
+            })
+
+        results = analyze_email_flooding_poc7(
+            analysis_emails,
+            baseline_profiles=None,
+            history_complete=False,
+        )
+
+        summary = {
+            "high_risk": sum(r["risk_level"] == "HIGH" for r in results),
+            "medium_risk": sum(r["risk_level"] == "MEDIUM" for r in results),
+            "low_risk": sum(r["risk_level"] == "LOW" for r in results),
+        }
+
+        result_data = {
+            "success": True,
+            "poc": 7,
+            "name": "Independent Email Flooding Analysis",
+            "emails_analysed": len(results),
+            "summary": summary,
+            "results": results,
+            "retrieval_status": {
+                "requested": len(live_emails),
+                "unique_messages": len(unique_emails),
+                "analysed": len(results),
+                "unavailable_ids": unavailable_ids,
+                "failed_body_fetch_ids": failed_body_ids,
+                "preview_only_ids": preview_only_ids,
+                "invalid_records": invalid_records,
+                "duplicate_ids": duplicate_ids,
+                "partial_coverage": bool(
+                    unavailable_ids or failed_body_ids or invalid_records or duplicate_ids
+                ),
+            },
+            "action": "REPORT ONLY - NO EMAIL WAS MOVED OR DELETED",
+        }
+
+        with POC7_JOBS_LOCK:
+            POC7_JOBS[job_id].update({
+                "status": "completed",
+                "result": result_data,
+            })
+
+    except Exception as exc:
+        logger.exception("POC7 background job failed for user %s.", user_id)
+        with POC7_JOBS_LOCK:
+            if job_id in POC7_JOBS:
+                POC7_JOBS[job_id].update({
+                    "status": "failed",
+                    "error": str(exc),
+                })
+
+
+@app.route("/api/poc7/detect", methods=["POST"])
+def detect_email_flooding_poc7():
+    user_id = authenticated_mail_user()
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+
+    job_id = str(uuid.uuid4())
+
+    with POC7_JOBS_LOCK:
+        POC7_JOBS[job_id] = {
+            "user_id": str(user_id),
+            "status": "processing",
+            "result": None,
+        }
+
+    worker = threading.Thread(
+        target=_poc7_background_worker,
+        args=(user_id, job_id),
+        daemon=True,
+    )
+    worker.start()
+
+    return jsonify({
+        "success": True,
+        "processing": True,
+        "job_id": job_id,
+    }), 202
+
+
+@app.route("/api/poc7/status/<job_id>", methods=["GET"])
+def poc7_job_status(job_id):
+    user_id = authenticated_mail_user()
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+
+    with POC7_JOBS_LOCK:
+        job = POC7_JOBS.get(job_id)
+
+        if not job or job["user_id"] != str(user_id):
+            return error_response("POC7 job not found.", 404)
+
+        response = dict(job)
+
+    if response["status"] == "completed":
+        return jsonify(response["result"])
+
+    if response["status"] == "failed":
+        return error_response(response.get("error", "POC7 scan failed."), 500)
+
+    return jsonify({
+        "success": True,
+        "processing": True,
+        "job_id": job_id,
+    }), 202
 # ---------------------------------------------------------
 # RUN SERVER WITH LOCAL HTTPS
 # ---------------------------------------------------------
@@ -2057,3 +2303,9 @@ if __name__ == "__main__":
         debug=True,
         ssl_context=(ssl_cert, ssl_key),
     )
+
+
+
+
+
+
