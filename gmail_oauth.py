@@ -1,4 +1,4 @@
-﻿
+
 import os
 import re
 import json
@@ -1225,58 +1225,55 @@ def fetch_email_bodies_for_user(user_id, email_ids):
             return results
         raise RuntimeError("Gmail is not connected.")
 
-    # Sequential requests avoid the previous burst of Gmail API calls.
-    for email_id in missing_ids:
+    # Controlled Gmail batch retrieval.
+    quota_reached = False
+    batch_size = 20
+
+    def _handle_body_response(request_id, response, exception):
+        nonlocal quota_reached
+
+        if exception is not None:
+            if isinstance(exception, HttpError) and _is_gmail_quota_error(exception):
+                quota_reached = True
+                _set_gmail_quota_cooldown(user_id)
+            else:
+                logger.warning("Body fetch failed for %s: %s", request_id, exception)
+            return
+
         try:
-            message = service.users().messages().get(
+            formatted = _format_email(response, include_body=True)
+            if not _has_email_body(formatted):
+                return
+
+            results[request_id] = formatted
+            _save_email_body_cache_item(user_id, request_id, formatted)
+        except Exception:
+            logger.exception("Could not process email body %s.", request_id)
+
+    for offset in range(0, len(missing_ids), batch_size):
+        if quota_reached or _gmail_quota_cooldown_active(user_id):
+            break
+
+        batch_ids = missing_ids[offset:offset + batch_size]
+        batch_request = service.new_batch_http_request(
+            callback=_handle_body_response
+        )
+
+        for email_id in batch_ids:
+            request = service.users().messages().get(
                 userId="me",
                 id=email_id,
                 format="full",
-            ).execute()
-
-            formatted = _format_email(
-                message,
-                include_body=True,
             )
+            batch_request.add(request, request_id=email_id)
 
-            # Do not return or cache a message without readable content.
-            if not _has_email_body(formatted):
-                logger.warning(
-                    "Message %s returned no readable body.",
-                    email_id,
-                )
-                continue
-
-            results[email_id] = formatted
-
-            _save_email_body_cache_item(
-                user_id,
-                email_id,
-                formatted,
-            )
-
-        except HttpError as exc:
-            if _is_gmail_quota_error(exc):
-                logger.warning(
-                    "Gmail quota reached for user %s. "
-                    "Stopping body retrieval after %s successful results.",
-                    user_id,
-                    len(results),
-                )
+        try:
+            batch_request.execute()
+        except Exception as exc:
+            if isinstance(exc, HttpError) and _is_gmail_quota_error(exc):
                 _set_gmail_quota_cooldown(user_id)
                 break
-
-            logger.exception(
-                "Could not retrieve body for message %s.",
-                email_id,
-            )
-
-        except Exception:
-            logger.exception(
-                "Unexpected body retrieval error for message %s.",
-                email_id,
-            )
-
+            logger.exception("Gmail body batch failed for user %s.", user_id)
     logger.info(
         "Body fetch user %s: %s usable bodies from %s requested IDs.",
         user_id,
