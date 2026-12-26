@@ -273,7 +273,7 @@ function Settings({
   const [accountStatus, setAccountStatus] = useState("");
   const [profileLoading, setProfileLoading] = useState(true);
   const [profileSaving, setProfileSaving] = useState(false);
-  const role = "";
+  const role = "User";
 
   // Load saved preferences when Settings mounts.
   const [preferences, setPreferences] = useState<SettingsPreferences>(

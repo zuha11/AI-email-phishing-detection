@@ -69,8 +69,6 @@ app.py.damaged-*
 app.py.poc3-backup
 src/*.before-*
 src/pages/*.before-*
-($content, $pattern).Count -ne 1) {
-e state missing. File not changed.
 rcpagesInbox.tsx*
 app.tsx
 apptsx.html
@@ -86,3 +84,23 @@ src/pages/sir_poc_standalone_v2/poc2_gmail_spam_ham_expansion/20261110T135403Z/*
 src/pages/sir_poc_standalone_v2/poc2_gmail_spam_ham_expansion/20261110T135403Z/build_and_train.py
 add_batch_endpoint.py
 remove_poc3_gmail.py
+
+# Local virtual environments and private runtime data
+.venv/
+venv/
+env/
+ENV/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3-wal
+*.sqlite3-shm
+local_data/
+local-data/
+private_local_data/
+private-local-data/
+runtime_backups/
+runtime-backups/
+runtime-backup/
+runtime-backup-*

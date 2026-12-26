@@ -1,5 +1,6 @@
 
 import { API_BASE } from "../api";
+import { buildPOC4SafeSnapshot, type POC4SourceEmail } from "../utils/poc4SafeEligibility";
 
 import {
   BriefcaseBusiness,
@@ -29,9 +30,13 @@ import {
 } from "react";
 
 const API_URL = `${API_BASE}/api/poc4/categorize-inbox`;
+const CATEGORY_CACHE_MAX_AGE_MS = 5 * 60 * 1000;
+const getCategoryRefreshKey = (userId: string) =>
+  `phishsense:categories:refresh-pending:${userId}`;
 
 type CategoriesProps = {
   userId?: string | number | null;
+  classifiedEmails?: POC4SourceEmail[];
 };
 
 type CategoryDefinition = {
@@ -54,11 +59,12 @@ type CategoryEmail = {
   raw: Record<string, unknown>;
 };
 
-const categoryEmailCache = new Map<string, { emails: CategoryEmail[]; updatedAt: number }>();
+type CategoryCache = { emails: CategoryEmail[]; updatedAt: number; snapshotKey?: string };
+const categoryEmailCache = new Map<string, CategoryCache>();
 
 function readPersistentCategoryCache(
   cacheKey: string
-): { emails: CategoryEmail[]; updatedAt: number } | undefined {
+): CategoryCache | undefined {
   try {
     const saved = localStorage.getItem(cacheKey);
     if (!saved) return undefined;
@@ -339,268 +345,232 @@ function extractEmails(payload: unknown): CategoryEmail[] {
     .map((item, index) => normalizeEmail(item, index));
 }
 
-function Categories({ userId }: CategoriesProps) {
-  const activeUserId =
-    userId === null || userId === undefined
-      ? ""
-      : String(userId);
+function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
+  const activeUserId = userId === null || userId === undefined ? "" : String(userId);
+  const safeSnapshot = useMemo(
+    () => buildPOC4SafeSnapshot(classifiedEmails),
+    [classifiedEmails]
+  );
+  const safeEmailIds = useMemo(
+    () => new Set(safeSnapshot.emails.map((email) => email.id)),
+    [safeSnapshot]
+  );
 
-  const [emails, setEmails] = useState<CategoryEmail[]>([]);
+  const [initialCategoryCache] = useState(() => {
+    const cacheKey = activeUserId ? `phishsense:categories:${activeUserId}` : "";
+    const cached = cacheKey
+      ? categoryEmailCache.get(cacheKey) ?? readPersistentCategoryCache(cacheKey)
+      : undefined;
+    return cached
+      ? { ...cached, emails: cached.emails.filter((email) => safeEmailIds.has(email.id)) }
+      : undefined;
+  });
+  const [emails, setEmails] = useState<CategoryEmail[]>(initialCategoryCache?.emails ?? []);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(
     null
   );
   const [selectedEmail, setSelectedEmail] = useState<CategoryEmail | null>(
     null
   );
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialCategoryCache);
   const [error, setError] = useState("");
-  const [lastUpdated, setLastUpdated] = useState("");
+  const [lastUpdated, setLastUpdated] = useState(
+    initialCategoryCache
+      ? new Date(initialCategoryCache.updatedAt).toLocaleTimeString()
+      : ""
+  );
 
   // Prevent an older request from replacing data from a newer request/account.
   const requestSequence = useRef(0);
 
   const loadCategorizedEmails = useCallback(
-    async (
-      signal?: AbortSignal,
-      forceRefresh = false,
-      backgroundRefresh = false
-    ) => {
+    async (signal?: AbortSignal, forceRefresh = false, backgroundRefresh = false) => {
       const requestId = ++requestSequence.current;
-      const loadingStartedAt = Date.now();
-
       if (!backgroundRefresh) setLoading(true);
       setError("");
 
-      const cacheKey = activeUserId
-        ? `phishsense:categories:${activeUserId}`
-        : "";
+      const cacheKey = activeUserId ? `phishsense:categories:${activeUserId}` : "";
+      const cached = cacheKey
+        ? categoryEmailCache.get(cacheKey) ?? readPersistentCategoryCache(cacheKey)
+        : undefined;
+      const filteredCached = cached?.emails.filter((email) => safeEmailIds.has(email.id)) ?? [];
 
-      const cached = cacheKey ? categoryEmailCache.get(cacheKey) : undefined;
-
-      if (!forceRefresh && cached && !backgroundRefresh) {
-        setEmails(cached.emails);
+      if (!forceRefresh && cached?.snapshotKey === safeSnapshot.snapshotKey) {
+        setEmails(filteredCached);
         setLastUpdated(new Date(cached.updatedAt).toLocaleTimeString());
         setLoading(false);
         return;
       }
+      if (cached) setEmails(filteredCached);
 
       try {
-        let response = await fetch(
-          forceRefresh ? `${API_URL}?refresh=true` : API_URL,
-          {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            credentials: "include",
-            cache: "no-store",
-            signal,
-          }
-        );
-
+        let response = await fetch(API_URL, {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          credentials: "include",
+          cache: "no-store",
+          signal,
+          body: JSON.stringify({
+            emails: safeSnapshot.emails,
+            snapshot_key: safeSnapshot.snapshotKey,
+            force_refresh: forceRefresh,
+          }),
+        });
         let payload: unknown = await response.json();
-
         if (requestId !== requestSequence.current) return;
 
         if (!response.ok && response.status !== 202) {
-          const message =
-            payload && typeof payload === "object"
-              ? readString(payload as Record<string, unknown>, [
-                  "error",
-                  "message",
-                ])
-              : "";
-
-          throw new Error(
-            message || `Server returned HTTP ${response.status}.`
-          );
+          const message = payload && typeof payload === "object"
+            ? readString(payload as Record<string, unknown>, ["error", "message"])
+            : "";
+          throw new Error(message || `Server returned HTTP ${response.status}.`);
         }
 
-        let payloadRecord =
-          payload && typeof payload === "object" && !Array.isArray(payload)
-            ? payload as Record<string, unknown>
-            : {};
-
-        let needsPolling =
-          response.status === 202 ||
-          payloadRecord.processing === true ||
-          (backgroundRefresh && payloadRecord.cached === true);
+        let payloadRecord = payload && typeof payload === "object" && !Array.isArray(payload)
+          ? payload as Record<string, unknown>
+          : {};
+        let needsPolling = response.status === 202 || payloadRecord.processing === true;
+        const requestedSnapshot = String(payloadRecord.snapshot_key ?? "");
 
         while (needsPolling) {
           await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(resolve, 1500);
-
             if (signal) {
               if (signal.aborted) {
                 clearTimeout(timer);
                 reject(new DOMException("Request aborted", "AbortError"));
                 return;
               }
-
-              signal.addEventListener(
-                "abort",
-                () => {
-                  clearTimeout(timer);
-                  reject(new DOMException("Request aborted", "AbortError"));
-                },
-                { once: true }
-              );
+              signal.addEventListener("abort", () => {
+                clearTimeout(timer);
+                reject(new DOMException("Request aborted", "AbortError"));
+              }, { once: true });
             }
           });
-
           if (requestId !== requestSequence.current) return;
 
-          response = await fetch(`${API_URL}/status`, {
-            method: "GET",
-            headers: { Accept: "application/json" },
-            credentials: "include",
-            cache: "no-store",
-            signal,
-          });
-
-          payload = await response.json();
-
-          if (requestId !== requestSequence.current) return;
-
-          if (!response.ok && response.status !== 202) {
-            const message =
-              payload && typeof payload === "object"
-                ? readString(payload as Record<string, unknown>, [
-                    "error",
-                    "message",
-                  ])
-                : "";
-
-            throw new Error(
-              message || `Categorization status returned HTTP ${response.status}.`
-            );
-          }
-
-          payloadRecord =
-            payload && typeof payload === "object" && !Array.isArray(payload)
-              ? payload as Record<string, unknown>
-              : {};
-
-          needsPolling =
-            response.status === 202 ||
-            payloadRecord.processing === true;
-        }
-
-        if (
-          payloadRecord.success === false
-        ) {
-          throw new Error(
-            readString(
-              payloadRecord,
-              ["error", "message"],
-              "The backend could not categorize the emails."
-            )
+          response = await fetch(
+            `${API_URL}/status?snapshot_key=${encodeURIComponent(requestedSnapshot)}`,
+            {
+              method: "GET",
+              headers: { Accept: "application/json" },
+              credentials: "include",
+              cache: "no-store",
+              signal,
+            }
           );
+          payload = await response.json();
+          if (requestId !== requestSequence.current) return;
+          if (!response.ok && response.status !== 202) {
+            const message = payload && typeof payload === "object"
+              ? readString(payload as Record<string, unknown>, ["error", "message"])
+              : "";
+            throw new Error(message || `Categorization status returned HTTP ${response.status}.`);
+          }
+          payloadRecord = payload && typeof payload === "object" && !Array.isArray(payload)
+            ? payload as Record<string, unknown>
+            : {};
+          needsPolling = response.status === 202 || payloadRecord.processing === true;
         }
 
-        const result = extractEmails(payload);
+        if (payloadRecord.success === false) {
+          throw new Error(readString(payloadRecord, ["error", "message"], "The backend could not categorize the emails."));
+        }
 
-        console.log("POC4 active frontend user ID:", activeUserId);
-        console.log("POC4 API payload:", payload);
-        console.log("POC4 extracted emails:", result.length);
-        console.log(
-          "POC4 normalized categories:",
-          result.map((email) => ({
-            id: email.id,
-            category: email.category,
-            originalCategory: email.raw.primary_category,
-          }))
+        const safeIds = new Set(safeSnapshot.emails.map((email) => email.id));
+        const result = extractEmails(payload).filter((email) =>
+          safeIds.has(email.id) && email.raw.final_classification === "Safe"
         );
-
         if (requestId !== requestSequence.current) return;
 
+        if (activeUserId) localStorage.removeItem(getCategoryRefreshKey(activeUserId));
         if (cacheKey) {
-          const savedCache = {
+          const savedCache: CategoryCache = {
             emails: result,
             updatedAt: Date.now(),
+            snapshotKey: safeSnapshot.snapshotKey,
           };
-
           categoryEmailCache.set(cacheKey, savedCache);
-
           try {
             localStorage.setItem(cacheKey, JSON.stringify(savedCache));
           } catch (error) {
             console.warn("Could not save category emails:", error);
           }
         }
-
         setEmails(result);
         setLastUpdated(new Date().toLocaleTimeString());
-
-        if (result.length === 0) {
-          console.warn("POC4 returned no extractable email records.");
-        }
       } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") {
-          return;
-        }
-
+        if (err instanceof Error && err.name === "AbortError") return;
         if (requestId !== requestSequence.current) return;
-
         console.error("POC4 loading failed:", err);
-
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Unable to connect to the email categorization service."
-        );
+        setError(err instanceof Error ? err.message : "Unable to connect to the email categorization service.");
       } finally {
-        if (requestId === requestSequence.current) {
-          const elapsed = Date.now() - loadingStartedAt;
-
-          if (!backgroundRefresh && elapsed < 5000) {
-            await new Promise(resolve =>
-              setTimeout(resolve, 5000 - elapsed)
-            );
-          }
-
-          if (requestId === requestSequence.current) {
-            setLoading(false);
-          }
-        }
+        if (requestId === requestSequence.current) setLoading(false);
       }
     },
-    [activeUserId]
+    [activeUserId, safeEmailIds, safeSnapshot]
   );
-  // Clear the previous account's data and fetch again whenever the
-  // authenticated frontend user changes or this page is mounted.
+  useEffect(() => {
+    const handleClassificationReanalysisComplete = (event: Event) => {
+      const detail = (event as CustomEvent<{ userId?: string }>).detail;
+      if (!activeUserId || detail?.userId !== activeUserId) return;
+      void loadCategorizedEmails(undefined, true, true);
+    };
+    window.addEventListener(
+      "smartmail-classification-reanalysis-complete",
+      handleClassificationReanalysisComplete
+    );
+    return () => window.removeEventListener(
+      "smartmail-classification-reanalysis-complete",
+      handleClassificationReanalysisComplete
+    );
+  }, [activeUserId, loadCategorizedEmails]);
+
+  // Category data is derived only from the current versioned Safe snapshot.
+  // The backend receives this already-classified in-memory snapshot; it does
+  // not retrieve Gmail or run security analysis.
   useEffect(() => {
     const controller = new AbortController();
-    const cacheKey = activeUserId
-      ? `phishsense:categories:${activeUserId}`
-      : "";
+    const cacheKey = activeUserId ? `phishsense:categories:${activeUserId}` : "";
     const cached = cacheKey
       ? categoryEmailCache.get(cacheKey) ?? readPersistentCategoryCache(cacheKey)
       : undefined;
-
+    const filtered = cached?.emails.filter((email) => safeEmailIds.has(email.id)) ?? [];
     if (cached && cacheKey) {
-      categoryEmailCache.set(cacheKey, cached);
-    }
-
-    setSelectedCategory(null);
-    setSelectedEmail(null);
-    setError('');
-
-    if (cached) {
-      setEmails(cached.emails);
+      categoryEmailCache.set(cacheKey, { ...cached, emails: filtered });
+      setEmails(filtered);
       setLastUpdated(new Date(cached.updatedAt).toLocaleTimeString());
-      setLoading(false);
-      void loadCategorizedEmails(controller.signal, false, true);
     } else {
       setEmails([]);
-      setLastUpdated('');
-      setLoading(true);
-      void loadCategorizedEmails(controller.signal);
     }
 
+    const cacheAgeMs = cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY;
+    const cacheMatchesSnapshot = cached?.snapshotKey === safeSnapshot.snapshotKey;
+    const cacheIsFresh = Boolean(
+      cached && cacheMatchesSnapshot && Number.isFinite(cacheAgeMs) &&
+      cacheAgeMs >= 0 && cacheAgeMs < CATEGORY_CACHE_MAX_AGE_MS
+    );
+    const classificationRefreshPending = Boolean(
+      activeUserId && localStorage.getItem(getCategoryRefreshKey(activeUserId)) === "13"
+    );
+    const refreshTimer = classificationRefreshPending || !cacheIsFresh
+      ? window.setTimeout(() => {
+          void loadCategorizedEmails(controller.signal, classificationRefreshPending, Boolean(cached));
+        }, 0)
+      : undefined;
+
     return () => {
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
       controller.abort();
       requestSequence.current += 1;
     };
-  }, [loadCategorizedEmails, activeUserId]);
+  }, [loadCategorizedEmails, activeUserId, safeEmailIds, safeSnapshot.snapshotKey]);
+
+  useEffect(() => {
+    if (selectedEmail && !safeEmailIds.has(selectedEmail.id)) {
+      setSelectedEmail(null);
+    }
+  }, [selectedEmail, safeEmailIds]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -609,7 +579,8 @@ function Categories({ userId }: CategoriesProps) {
       counts[category.name] = 0;
     }
 
-    for (const email of emails) {
+    const eligibleEmails = emails.filter((email) => safeEmailIds.has(email.id));
+    for (const email of eligibleEmails) {
       const assignedCategories =
         email.categories?.length > 0
           ? email.categories
@@ -635,12 +606,12 @@ function Categories({ userId }: CategoriesProps) {
     }
     console.log("POC4 final category counts:", counts);
     return counts;
-  }, [emails]);
+  }, [emails, safeEmailIds]);
 
   const visibleEmails = useMemo(
     () =>
       selectedCategory
-        ? emails.filter((email) => {
+        ? emails.filter((email) => safeEmailIds.has(email.id) && (() => {
             const assignedCategories =
               email.categories?.length > 0
                 ? email.categories
@@ -651,9 +622,9 @@ function Categories({ userId }: CategoriesProps) {
                 categoryKey(normalizeCategory(category)) ===
                 categoryKey(selectedCategory)
             );
-          })
+          })())
         : [],
-    [emails, selectedCategory]
+    [emails, selectedCategory, safeEmailIds]
   );
   const handleCategoryClick = (categoryName: string) => {
     console.log("CATEGORY CLICKED:", categoryName);
@@ -747,25 +718,12 @@ function Categories({ userId }: CategoriesProps) {
         }
 
         .category-summary {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 10px;
-          margin-bottom: 22px;
+          margin-bottom: 14px;
         }
 
         .category-summary span {
-          border: 1px solid #e9e7f4;
-          background: #fff;
-          border-radius: 10px;
-          padding: 10px 13px;
-          color: #777985;
-          font-size: 12px;
-        }
-
-        .category-summary strong {
-          color: #292a35;
-          margin-right: 5px;
-          font-size: 14px;
+          color: #898b97;
+          font-size: 11px;
         }
 
         .category-grid {
@@ -1075,13 +1033,7 @@ function Categories({ userId }: CategoriesProps) {
         }
 
         [data-theme="dark"] .category-summary span {
-          background: var(--sm-dark-card, #1c1b29);
-          border-color: var(--sm-dark-border, #343143);
           color: var(--sm-dark-muted, #aaa4b8);
-        }
-
-        [data-theme="dark"] .category-summary strong {
-          color: var(--sm-dark-text, #eeeaf7);
         }
 
         [data-theme="dark"] .category-card {
@@ -1280,24 +1232,11 @@ function Categories({ userId }: CategoriesProps) {
           </button>
         </div>
 
-        <div className="category-summary">
-          <span>
-            <strong>{emails.length}</strong> categorized messages returned
-          </span>
-
-          <span>
-            <strong>
-              {
-                categories.filter(
-                  (category) => categoryCounts[category.name] > 0
-                ).length
-              }
-            </strong>{" "}
-            categories with emails
-          </span>
-
-          {lastUpdated && <span>Last refreshed: {lastUpdated}</span>}
-        </div>
+        {lastUpdated && (
+          <div className="category-summary">
+            <span>Last refreshed: {lastUpdated}</span>
+          </div>
+        )}
 
         {loading && (
           <div className="category-message neutral" role="status">

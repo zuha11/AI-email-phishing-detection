@@ -95,17 +95,13 @@ function PasswordField({
 }
 
 export default function LoginApp() {
-  const [screen, setScreen] = useState<Screen>("login");
+  const [screen, setScreen] = useState<Screen>(() =>
+    new URLSearchParams(window.location.search).has("token") ? "reset" : "login"
+  );
 
-  const [email, setEmail] = useState("zuhasamrin5@gmail.com");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [rememberMe, setRememberMe] = useState(false);
-
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [resetToken, setResetToken] = useState(
-    new URLSearchParams(window.location.search).get("token") || ""
-  );
 
   const [fullName, setFullName] = useState("");
   const [newEmail, setNewEmail] = useState("");
@@ -121,6 +117,10 @@ export default function LoginApp() {
   const googleButtonRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (new URLSearchParams(window.location.search).has("token")) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+
     const savedEmail = localStorage.getItem("smartmail_email");
 
     if (savedEmail) {
@@ -134,29 +134,40 @@ export default function LoginApp() {
   // -------------------------------------------------------
 
   const postAuth = async (endpoint: string, body?: unknown) => {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      credentials: "include",
-      body: JSON.stringify(body ?? {}),
-    });
-
-    const responseText = await response.text();
-
-    let data: Record<string, any> = {};
-
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 30_000);
     try {
-      data = JSON.parse(responseText);
-    } catch {
-      throw new Error(
-        "The server returned an invalid response. Please restart the backend."
-      );
-    }
+      const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        credentials: "include",
+        body: JSON.stringify(body ?? {}),
+        signal: controller.signal,
+      });
 
-    return { response, data };
+      const responseText = await response.text();
+      let data: Record<string, any> = {};
+
+      try {
+        data = JSON.parse(responseText);
+      } catch {
+        throw new Error(
+          "The server returned an invalid response. Please restart the backend."
+        );
+      }
+
+      return { response, data };
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error("The authentication request timed out. Please try again.");
+      }
+      throw error;
+    } finally {
+      window.clearTimeout(timeout);
+    }
   };
 
   // -------------------------------------------------------
@@ -528,130 +539,6 @@ export default function LoginApp() {
   };
 
   // -------------------------------------------------------
-  // PASSWORD RESET REQUEST
-  // -------------------------------------------------------
-
-  const handleResetRequest = async (
-    event: React.FormEvent<HTMLFormElement>
-  ) => {
-    event.preventDefault();
-    setMessage("");
-
-    if (!email.trim()) {
-      setMessage("Please enter your account email address.");
-      return;
-    }
-
-    if (loading) return;
-
-    setLoading(true);
-
-    try {
-      const { response, data } = await postAuth(
-        "/api/auth/password-reset/request",
-        {
-          email: email.trim(),
-        }
-      );
-
-      if (!response.ok || data.success !== true) {
-        throw new Error(
-          data.error ||
-            data.message ||
-            "Could not request a password reset."
-        );
-      }
-
-      setMessage(
-        data.message ||
-          "If an account exists for this email, password reset instructions have been sent."
-      );
-      setScreen("reset");
-    } catch (error) {
-      console.error("Password reset request error:", error);
-
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : "Could not request a password reset."
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // -------------------------------------------------------
-  // SAVE NEW PASSWORD
-  // -------------------------------------------------------
-
-  const handleSavePassword = async (
-    event: React.FormEvent<HTMLFormElement>
-  ) => {
-    event.preventDefault();
-    setMessage("");
-
-    if (!resetToken.trim()) {
-      setMessage(
-        "Please open the password-reset link from your email, or enter its reset token."
-      );
-      return;
-    }
-
-    if (newPassword.length < 8) {
-      setMessage("Password must be at least 8 characters long.");
-      return;
-    }
-
-    if (newPassword !== confirmPassword) {
-      setMessage("Passwords do not match. Please try again.");
-      return;
-    }
-
-    if (loading) return;
-
-    setLoading(true);
-
-    try {
-      const { response, data } = await postAuth(
-        "/api/auth/password-reset/confirm",
-        {
-          token: resetToken.trim(),
-          new_password: newPassword,
-        }
-      );
-
-      if (!response.ok || data.success !== true) {
-        throw new Error(
-          data.error ||
-            data.message ||
-            "Could not reset your password."
-        );
-      }
-
-      setNewPassword("");
-      setConfirmPassword("");
-      setResetToken("");
-      window.history.replaceState({}, document.title, window.location.pathname);
-
-      setScreen("login");
-      setMessage(
-        data.message ||
-          "Your password has been changed successfully. Please sign in."
-      );
-    } catch (error) {
-      console.error("Password reset confirmation error:", error);
-
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : "Could not reset your password."
-      );
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // -------------------------------------------------------
   // ACCOUNT CREATION
   // -------------------------------------------------------
 
@@ -796,13 +683,6 @@ export default function LoginApp() {
                   <span>Remember me</span>
                 </label>
 
-                <button
-                  type="button"
-                  className="forgot-password"
-                  onClick={() => navigate("forgot")}
-                >
-                  Forgot password?
-                </button>
               </div>
 
               <button
@@ -932,125 +812,12 @@ export default function LoginApp() {
           </div>
         )}
 
-        {/* FORGOT PASSWORD SCREEN */}
-
-        {screen === "forgot" && (
+        {(screen === "forgot" || screen === "reset") && (
           <div className="login-content">
-            <h2>Forgot Password?</h2>
-
-            <p className="subtitle">
-              Enter your account email address to request a password
-              reset.
+            <h2>Password Recovery Unavailable</h2>
+            <p className="subtitle" role="status">
+              Password recovery is temporarily unavailable during the local demonstration. Please return to sign in using your current sign-in method.
             </p>
-
-            <form onSubmit={handleResetRequest}>
-              <label htmlFor="forgot-email">Email Address</label>
-
-              <input
-                id="forgot-email"
-                type="email"
-                placeholder="Enter your account email"
-                value={email}
-                onChange={(event) => {
-                  setEmail(event.target.value);
-                  setMessage("");
-                }}
-                autoComplete="email"
-                required
-              />
-
-              <button
-                type="submit"
-                className="sign-in-button"
-                disabled={loading}
-              >
-                {loading ? "Sending..." : "Send Reset Instructions"}
-              </button>
-            </form>
-
-            {message && (
-              <div className="login-message" role="status">
-                {message}
-              </div>
-            )}
-
-            <button
-              type="button"
-              className="create-account"
-              onClick={() => navigate("login")}
-            >
-              Back to Login
-            </button>
-          </div>
-        )}
-
-        {/* RESET PASSWORD SCREEN */}
-
-        {screen === "reset" && (
-          <div className="login-content">
-            <h2>Reset Password</h2>
-
-            <p className="subtitle">
-              Enter the reset token from your email and choose a new
-              password.
-            </p>
-
-            <form onSubmit={handleSavePassword}>
-              <label htmlFor="reset-token">Reset Token</label>
-
-              <input
-                id="reset-token"
-                type="text"
-                placeholder="Paste your reset token"
-                value={resetToken}
-                onChange={(event) => {
-                  setResetToken(event.target.value);
-                  setMessage("");
-                }}
-                required
-              />
-
-              <label htmlFor="new-password">New Password</label>
-
-              <PasswordField
-                id="new-password"
-                placeholder="Enter new password"
-                value={newPassword}
-                onChange={(value) => {
-                  setNewPassword(value);
-                  setMessage("");
-                }}
-              />
-
-              <label htmlFor="confirm-password">
-                Confirm Password
-              </label>
-
-              <PasswordField
-                id="confirm-password"
-                placeholder="Confirm new password"
-                value={confirmPassword}
-                onChange={(value) => {
-                  setConfirmPassword(value);
-                  setMessage("");
-                }}
-              />
-
-              <button
-                type="submit"
-                className="sign-in-button"
-                disabled={loading}
-              >
-                {loading ? "Saving..." : "Save New Password"}
-              </button>
-            </form>
-
-            {message && (
-              <div className="login-message" role="status">
-                {message}
-              </div>
-            )}
-
             <button
               type="button"
               className="create-account"

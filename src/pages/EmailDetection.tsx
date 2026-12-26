@@ -9,6 +9,23 @@ import {
 } from "lucide-react";
 
 type EmailDetectionProps = {
+  emails?: Array<{
+    id: string;
+    sender: string;
+    address: string;
+    display_name?: string;
+    receiver?: string;
+    reply_to?: string;
+    html_body?: string;
+    headers?: Record<string, string>;
+    subject: string;
+    body?: string;
+    preview: string;
+    time: string;
+    unread?: boolean;
+  }>;
+  emailsLoaded?: boolean;
+  emailsError?: string;
   onOpenLogin?: () => void;
   onScanComplete?: (email: EmailItem, result: ScanResult) => void;
 };
@@ -17,6 +34,11 @@ type EmailItem = {
   id: string;
   sender: string;
   address: string;
+  display_name?: string;
+  receiver?: string;
+  reply_to?: string;
+  html_body?: string;
+  headers?: Record<string, string>;
   subject: string;
   body: string;
   date: string;
@@ -30,6 +52,8 @@ type ScanResult = {
   confidence: number | null;
   reviewRequired: boolean;
   reviewReasons: string[];
+  finalClassification: "Safe" | "Spam" | "Phishing" | "Review" | "Pending";
+  routingReason?: string;
   message?: string;
 };
 
@@ -86,6 +110,11 @@ function normalizeEmail(raw: any, index: number): EmailItem {
     id: String(raw?.id ?? raw?.email_id ?? raw?.uid ?? index),
     sender,
     address: address || (sender.includes("@") ? sender : ""),
+    display_name: String(raw?.sender_name ?? raw?.display_name ?? sender),
+    receiver: String(raw?.receiver ?? raw?.to ?? ""),
+    reply_to: String(raw?.reply_to ?? raw?.replyTo ?? ""),
+    html_body: typeof raw?.bodyHtml === "string" ? raw.bodyHtml : "",
+    headers: raw?.headers && typeof raw.headers === "object" ? raw.headers : {},
     subject: String(raw?.subject ?? raw?.title ?? "(No subject)"),
     body: String(
       raw?.body ??
@@ -198,7 +227,11 @@ function getPrediction(payload: any): ScanResult | null {
         prediction,
         label,
         confidence,
-        reviewRequired: item.review_required === true,
+        reviewRequired: item.final_classification === "Review" || item.classification === "Review",
+        finalClassification: ["Safe", "Spam", "Phishing", "Review"].includes(String(item.final_classification ?? item.classification))
+          ? String(item.final_classification ?? item.classification) as ScanResult["finalClassification"]
+          : "Pending",
+        routingReason: typeof item.routing_reason_code === "string" ? item.routing_reason_code : undefined,
         reviewReasons: Array.isArray(item.review_reasons)
           ? item.review_reasons.filter(
               (reason: unknown): reason is string =>
@@ -216,13 +249,37 @@ function getPrediction(payload: any): ScanResult | null {
   return null;
 }
 
-function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
-  const [emails, setEmails] = useState<EmailItem[]>([]);
+function EmailDetection({ emails: sharedEmails, emailsLoaded = false, emailsError = "", onOpenLogin, onScanComplete }: EmailDetectionProps) {
+  const [fetchedEmails, setFetchedEmails] = useState<EmailItem[]>([]);
   const [selectedEmailId, setSelectedEmailId] =
     useState(SAMPLE_EMAIL.id);
 
-  const [emailLoading, setEmailLoading] = useState(true);
+  const [emailLoadingState, setEmailLoadingState] = useState(true);
   const [emailLoadError, setEmailLoadError] = useState("");
+
+  const emails = useMemo<EmailItem[]>(() => {
+    if (!sharedEmails || !emailsLoaded) return fetchedEmails;
+    return sharedEmails.map((email) => ({
+      id: email.id,
+      sender: email.sender,
+      address: email.address || email.sender,
+      display_name: email.display_name,
+      receiver: email.receiver ?? "",
+      reply_to: email.reply_to ?? "",
+      html_body: email.html_body ?? "",
+      headers: email.headers ?? {},
+      subject: email.subject,
+      body: email.body ?? "",
+      date: email.time,
+      unread: Boolean(email.unread),
+    }));
+  }, [fetchedEmails, sharedEmails, emailsLoaded]);
+  const emailLoading = sharedEmails ? !emailsLoaded && !emailsError : emailLoadingState;
+  const visibleEmailLoadError = sharedEmails
+    ? emailsError || (emailsLoaded && emails.length === 0
+      ? "POC 1 returned no emails. The sample email is shown instead."
+      : "")
+    : emailLoadError;
 
   const [scanLoading, setScanLoading] = useState(false);
   const [scanResult, setScanResult] =
@@ -232,15 +289,39 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
   const selectedEmail = useMemo(
     () =>
       emails.find((email) => email.id === selectedEmailId) ??
+      emails[0] ??
       SAMPLE_EMAIL,
     [emails, selectedEmailId]
   );
 
-  const fullBodyPromisesRef = useRef<Map<string, Promise<string>>>(new Map());
+  type FullEmailEvidence = {
+    body: string;
+    html_body: string;
+    headers: Record<string, string>;
+    sender: string;
+    address: string;
+    display_name: string;
+    receiver: string;
+    reply_to: string;
+  };
+  const fullBodyPromisesRef = useRef<Map<string, Promise<FullEmailEvidence>>>(new Map());
 
-  const getFullEmailBody = (emailId: string): Promise<string> => {
+  const getFullEmailBody = (emailId: string): Promise<FullEmailEvidence> => {
     const existing = fullBodyPromisesRef.current.get(emailId);
     if (existing) return existing;
+
+    if (selectedEmail.id === emailId && selectedEmail.body.trim()) {
+      return Promise.resolve({
+        body: selectedEmail.body,
+        html_body: selectedEmail.html_body ?? "",
+        headers: selectedEmail.headers ?? {},
+        sender: selectedEmail.sender,
+        address: selectedEmail.address,
+        display_name: selectedEmail.display_name ?? selectedEmail.sender,
+        receiver: selectedEmail.receiver ?? "",
+        reply_to: selectedEmail.reply_to ?? "",
+      });
+    }
 
     const request = (async () => {
       const response = await fetch(
@@ -273,7 +354,16 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
         );
       }
 
-      return body;
+      return {
+        body,
+        html_body: String(fullEmail?.bodyHtml ?? fullEmail?.body_html ?? ""),
+        headers: fullEmail?.headers && typeof fullEmail.headers === "object" ? fullEmail.headers : {},
+        sender: String(fullEmail?.sender ?? selectedEmail.sender),
+        address: String(fullEmail?.address ?? selectedEmail.address),
+        display_name: String(fullEmail?.sender_name ?? fullEmail?.display_name ?? selectedEmail.display_name ?? selectedEmail.sender),
+        receiver: String(fullEmail?.receiver ?? fullEmail?.to ?? selectedEmail.receiver ?? ""),
+        reply_to: String(fullEmail?.reply_to ?? fullEmail?.replyTo ?? selectedEmail.reply_to ?? ""),
+      };
     })();
 
     fullBodyPromisesRef.current.set(emailId, request);
@@ -286,10 +376,12 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
     void getFullEmailBody(selectedEmail.id).catch(() => {});
   }, [selectedEmail.id]);
   useEffect(() => {
+    if (sharedEmails) return;
+
     let cancelled = false;
 
     async function loadEmails() {
-      setEmailLoading(true);
+      setEmailLoadingState(true);
       setEmailLoadError("");
 
       try {
@@ -314,7 +406,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
 
         if (cancelled) return;
 
-        setEmails(normalized);
+        setFetchedEmails(normalized);
 
         if (normalized.length > 0) {
           setSelectedEmailId(normalized[0].id);
@@ -333,7 +425,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
         }
       } finally {
         if (!cancelled) {
-          setEmailLoading(false);
+        setEmailLoadingState(false);
         }
       }
     }
@@ -343,7 +435,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [sharedEmails]);
 
   const runPhishingScan = async () => {
     setScanLoading(true);
@@ -351,13 +443,24 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
     setScanResult(null);
 
     try {
-      let scanBody = selectedEmail.body;
-      let scanSubject = selectedEmail.subject;
-      let scanSender = selectedEmail.address || selectedEmail.sender;
+      let evidence: FullEmailEvidence = {
+        body: selectedEmail.body,
+        html_body: selectedEmail.html_body ?? "",
+        headers: selectedEmail.headers ?? {},
+        sender: selectedEmail.sender,
+        address: selectedEmail.address,
+        display_name: selectedEmail.display_name ?? selectedEmail.sender,
+        receiver: selectedEmail.receiver ?? "",
+        reply_to: selectedEmail.reply_to ?? "",
+      };
+      const scanSubject = selectedEmail.subject;
 
       if (selectedEmail.id !== "sample-email") {
-        scanBody = await getFullEmailBody(selectedEmail.id);
+        evidence = await getFullEmailBody(selectedEmail.id);
       }
+      const scanSender = evidence.address
+        ? `${evidence.display_name} <${evidence.address}>`
+        : evidence.sender;
       const response = await fetch(SCAN_URL, {
         method: "POST",
         headers: {
@@ -367,7 +470,12 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
         body: JSON.stringify({
           subject: scanSubject,
           sender: scanSender,
-          body: scanBody,
+          display_name: evidence.display_name,
+          receiver: evidence.receiver,
+          reply_to: evidence.reply_to,
+          body: evidence.body,
+          html_body: evidence.html_body,
+          headers: evidence.headers,
         }),
       });
 
@@ -399,7 +507,17 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
 
       setScanResult(result);
       onScanComplete?.(
-        { ...selectedEmail, body: scanBody },
+        {
+          ...selectedEmail,
+          sender: evidence.display_name,
+          address: evidence.address,
+          display_name: evidence.display_name,
+          receiver: evidence.receiver,
+          reply_to: evidence.reply_to,
+          body: evidence.body,
+          html_body: evidence.html_body,
+          headers: evidence.headers,
+        },
         result
       );
     } catch (error) {
@@ -432,11 +550,9 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
     }
   };
 
-  const isReview = scanResult?.reviewRequired === true;
-
-  const isPhishing =
-    scanResult?.prediction === 1 ||
-    scanResult?.label.toLowerCase().includes("phish") === true;
+  const isReview = scanResult?.finalClassification === "Review";
+  const isPhishing = scanResult?.finalClassification === "Phishing";
+  const finalLabel = scanResult?.finalClassification ?? "Pending";
 
   return (
     <>
@@ -1040,7 +1156,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
             >
               {emails.map((email) => (
                 <option key={email.id} value={email.id}>
-                  {email.subject} Ã¢â‚¬â€ {email.address || email.sender}
+                  {email.subject} — {email.address || email.sender}
                 </option>
               ))}
             </select>
@@ -1049,19 +1165,19 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
 
         {emailLoading && (
           <p className="detection-status info" role="status">
-            Connecting to POC 1 and loading your Gmail emailsÃ¢â‚¬Â¦
+            Connecting to POC 1 and loading your Gmail emails…
           </p>
         )}
 
-        {!emailLoading && emailLoadError && (
+        {!emailLoading && visibleEmailLoadError && (
           <p className="detection-status error" role="alert">
-            {emailLoadError}
+            {visibleEmailLoadError}
           </p>
         )}
 
         {scanLoading && (
           <p className="detection-loading" role="status">
-            PhishShield AI is analyzing the selected emailÃ¢â‚¬Â¦
+            PhishShield AI is analyzing the selected email…
           </p>
         )}
 
@@ -1080,7 +1196,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
             <span className="phishing-badge">
               <ShieldAlert size={15} />
               {scanResult
-                ? scanResult.label
+                ? finalLabel.toUpperCase()
                 : "NOT YET SCANNED"}
             </span>
           </div>
@@ -1170,7 +1286,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
                 aria-busy={scanLoading}
               >
                 {scanLoading
-                  ? "ScanningÃ¢â‚¬Â¦"
+                  ? "Scanning…"
                   : "Scan Email Manually"}
               </button>
 
@@ -1194,7 +1310,7 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
                   aria-busy={scanLoading}
                 >
                   <ShieldCheck size={18} />
-                  {scanLoading ? "CheckingÃ¢â‚¬Â¦" : "Check Email"}
+                  {scanLoading ? "Checking…" : "Check Email"}
                   <LinkIcon size={15} />
                 </button>
               </div>
@@ -1214,15 +1330,21 @@ function EmailDetection({ onOpenLogin, onScanComplete }: EmailDetectionProps) {
             role="status"
             aria-live="polite"
           >
-            <h2>{isReview ? "Needs Review" : scanResult.label}</h2>
+            <h2>{finalLabel === "Pending" ? "Analysis pending" : finalLabel}</h2>
 
             <p>
               {isReview
-                ? "The email requires additional review. The underlying ML prediction is preserved, but the result should not be treated as a confirmed classification."
+                ? "The combined security analysis requires additional review."
                 : isPhishing
-                  ? "The POC 3 model classified this email as potentially phishing. Verify the sender independently before interacting with the email."
-                  : "The POC 3 model classified this email as legitimate. This prediction does not guarantee the email is safe."}
+                  ? "The combined security analysis classified this email as phishing."
+                  : finalLabel === "Safe"
+                    ? "The combined security analysis classified this email as safe."
+                    : finalLabel === "Spam"
+                      ? "The combined security analysis classified this email as spam."
+                      : "The combined security analysis did not return a valid final folder."}
+              {` Raw POC3 model prediction: ${scanResult.label}.`}
             </p>
+            {scanResult.routingReason && <p>Routing reason: {scanResult.routingReason}</p>}
 
             {isReview && scanResult.reviewReasons.length > 0 && (
               <ul>

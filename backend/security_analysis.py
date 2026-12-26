@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from email.utils import parseaddr
 from html.parser import HTMLParser
+import html
 from pathlib import Path
 import base64
 import ipaddress
@@ -563,6 +564,21 @@ _FREE_WEBMAIL_DOMAINS = {
     "icloud.com", "gmx.com", "mail.com",
 }
 _ACTION_REQUEST_RE = re.compile(r"\b(?:verify|log\s*in|sign\s*in|update|confirm|unlock|restore|activate|review|cancel|stop)\b", re.I)
+_R2_SECURITY_SENSITIVE_ACTION_RE = re.compile(
+    r"\b(?:verify|confirm|log\s*in|sign\s*in|update|review|reset|restore|unlock|"
+    r"reactivate|secure|change|submit|provide|enter)\b[^.!?\n]{0,80}\b"
+    r"(?:your\s+)?(?:account|profile|login|sign[- ]?in|password|passcode|"
+    r"credentials?|verification\s+code|one[- ]time\s+code|otp|pin|"
+    r"identity|personal\s+information|bank(?:ing)?\s+details|payment\s+details|"
+    r"transaction|billing|financial\s+details)\b|"
+    r"\b(?:your\s+)?(?:account|profile|login|sign[- ]?in|password|passcode|"
+    r"credentials?|verification\s+code|one[- ]time\s+code|otp|pin|identity|"
+    r"personal\s+information|bank(?:ing)?\s+details|payment\s+details|"
+    r"transaction|billing|financial\s+details)\b"
+    r"[^.!?\n]{0,80}\b(?:verify|confirm|log\s*in|sign\s*in|update|review|reset|"
+    r"restore|unlock|reactivate|secure|change|submit|provide|enter)\b",
+    re.I,
+)
 _R2_DIRECTION_RE = re.compile(
     r"\b(?:please|kindly|click|tap|open|visit|follow|select|go\s+to|continue\s+to|"
     r"you\s+(?:must|need\s+to|should|are\s+required\s+to)|action\s+required)\b|"
@@ -844,10 +860,142 @@ def _poc3_r4_segments(text: str) -> list[str]:
     ]
 
 
+_DELIVERED_CODE_ITEM_RE = re.compile(
+    r"^(?:one[- ]time\s+(?:password|code)|otps?|verification\s+codes?|"
+    r"sign[- ]in\s+codes?|login\s+codes?|authentication\s+codes?|passcodes?)$", re.I,
+)
+
+_DELIVERED_CODE_USAGE_ACTION_RE = re.compile(
+    r"\b(?:enter|input|type|use|verify|confirm|submit|scan|copy)\b", re.I,
+)
+
+_CODE_DISCLOSURE_ACTION_RE = re.compile(
+    r"\b(?:reply|send|share|provide|disclose|upload|email|tell|text|forward)\b", re.I,
+)
+
+_SENSITIVE_REQUEST_SCOPE_BREAK_RE = re.compile(
+    r"\b(?:if|when|unless|although|though|but|however|instead|then|later|"
+    r"previously|earlier|after|before|while|because|whereas|except)\b",
+    re.I,
+)
+
+_POC3_R4_PRESSURE_ACTION_RE = re.compile(
+    r"\b(?:please\s+)?(?:share|send|provide|enter|input|type|confirm|submit|disclose|upload|"
+    r"reply\s+with|email\s+us|tell\s+us)\b", re.I,
+)
+
+_POC3_R4_ACCOUNT_CONSEQUENCE_RE = re.compile(
+    r"\b(?:suspend(?:ed|ing|sion)?|suspens(?:ion|ions)|block(?:ed|ing)?|disable(?:d|ment)?|"
+    r"close(?:d|ure)?|restrict(?:ed|ion)?|lock(?:ed|out)?|terminate(?:d)?|"
+    r"deactivat(?:e|ed|ion)|delet(?:e|ed|ion)|lose|loss|remov(?:e|ed))\b", re.I,
+)
+
+_POC3_R4_ACTION_CONSEQUENCE_LINK_RE = re.compile(
+    r"\b(?:unless|otherwise|else|if\s+(?:you|no\s+action|there\s+is\s+no)|"
+    r"or\s+(?:(?:your|the)\s+)?(?:account|access|mailbox)|to\s+(?:avoid|prevent)|"
+    # Account-continuity language explicitly links the requested action to the
+    # threatened consequence (for example, "enter ... to keep it active").
+    r"(?:to\s+)?(?:keep|maintain|retain)\s+(?:(?:your|the)\s+)?"
+    r"(?:it|account|access|mailbox|profile)\s+(?:active|open|enabled|available)|"
+    r"\bavoid\b[^.!?\n]{0,40}\b(?:suspend|block|disable|close|restrict|"
+    r"lock|terminate|deactivat|delet|lose|loss)|failure\s+to\s+act|"
+    r"without\s+(?:taking\s+)?action)\b", re.I,
+)
+
+def _sensitive_request_pairs(
+    segment: str, *, include_auth_codes: bool = True,
+) -> list[tuple[re.Match[str], re.Match[str]]]:
+    """Pair request actions with their closest direct sensitive-data objects."""
+    actions = list(_SENSITIVE_REQUEST_ACTION_RE.finditer(segment))
+    item_by_span: dict[tuple[int, int], re.Match[str]] = {}
+    patterns = (_ADDITIONAL_SENSITIVE_DATA_RE, INBOX_AUTH_CODE_TERM_RE) if include_auth_codes else (_ADDITIONAL_SENSITIVE_DATA_RE,)
+    for pattern in patterns:
+        for item in pattern.finditer(segment):
+            item_by_span[(item.start(), item.end())] = item
+    items = sorted(item_by_span.values(), key=lambda item: (item.start(), -item.end()))
+    pairs: list[tuple[re.Match[str], re.Match[str]]] = []
+    for action_index, action in enumerate(actions):
+        following = [item for item in items if item.start() >= action.end()]
+        if not following:
+            continue
+        item = following[0]
+        between = segment[action.end():item.start()]
+        if item.start() - action.end() > 90 or _SENSITIVE_REQUEST_SCOPE_BREAK_RE.search(between):
+            continue
+        if any(other.start() >= action.end() and other.end() <= item.start()
+               for other in actions[action_index + 1:]):
+            continue
+        pairs.append((action, item))
+
+        # Preserve coordinated lists ("name and date of birth") without
+        # allowing an action to reach a separate later clause or request.
+        prior_item = item
+        for extra in following[1:]:
+            connector = segment[prior_item.end():extra.start()]
+            if extra.start() - prior_item.end() > 45:
+                break
+            if not re.fullmatch(
+                r"\s*(?:(?:,\s*)?(?:and|or)\s+|,\s*)?"
+                r"(?:(?:your|the|a|an|additional|personal|financial|identity)\s+)*",
+                connector, re.I,
+            ):
+                break
+            if any(other.start() >= prior_item.end() and other.end() <= extra.start()
+                   for other in actions):
+                break
+            pairs.append((action, extra))
+            prior_item = extra
+    return pairs
+
+def _poc3_r4_is_application_login_instruction(text: str) -> bool:
+    """Recognize local app sign-in instructions without treating them as handoff."""
+    segments = _poc3_r4_segments(str(text or ""))
+    app_login = re.compile(
+        r"\b(?:log|sign)\s+in\b[^.!?;\n]{0,100}\b(?:app|application)\b|"
+        r"\b(?:app|application)\b[^.!?;\n]{0,100}\b(?:log|sign)\s+in\b", re.I,
+    )
+    entry = re.compile(r"\b(?:enter|input|type|confirm)\b", re.I)
+    for index, segment in enumerate(segments):
+        if not entry.search(segment) or not _CREDENTIAL_REQUEST_RE.search(segment):
+            continue
+        nearby = " ".join(segments[max(0, index - 4):min(len(segments), index + 2)])
+        if app_login.search(nearby):
+            return True
+    return False
+
+def _poc3_r4_request_pressure_related(text: str) -> bool:
+    """Require a credential request tied locally to account consequence pressure."""
+    segments = _poc3_r4_segments(str(text or ""))
+    for index, segment in enumerate(segments):
+        if not _credential_disclosure_evidence(segment):
+            continue
+        if _has_coercive_account_threat(segment):
+            return True
+        for start in (max(0, index - 1), index):
+            window = " ".join(segments[start:min(len(segments), start + 2)])
+            if (
+                re.search(r"\b(?:account|mailbox|profile|access|sign[- ]?in|login)\b", window, re.I)
+                and _POC3_R4_ACCOUNT_CONSEQUENCE_RE.search(window)
+                and _POC3_R4_ACTION_CONSEQUENCE_LINK_RE.search(window)
+                and _POC3_R4_PRESSURE_ACTION_RE.search(window)
+            ):
+                return True
+    return False
+
+def _poc3_r4_sensitive_item_count(text: str) -> int:
+    """Count distinct sensitive-item concepts without case-only duplicates."""
+    matches = re.findall(
+        r"\b(?:otp|one[- ]time\s+(?:password|code)|pin|cvv|password|passcode|"
+        r"recovery\s+code|credentials|login\s+details|card\s+(?:number|details)|bank\s+details)\b",
+        str(text or ""), re.I,
+    )
+    return len({match.casefold() for match in matches})
+
 def _poc3_r4_request_facts(text: str) -> tuple[bool, str | None, bool]:
     """Return affirmative request, its contextual phrase, and request/event conflict."""
     text = str(text or "")
     completed = bool(_POC3_R4_COMPLETED_EVENT_RE.search(text))
+    ordinary_code_delivery = _is_ordinary_otp_delivery("", text)
     affirmative = False
     evidence = None
     for segment in _poc3_r4_segments(text):
@@ -858,23 +1006,22 @@ def _poc3_r4_request_facts(text: str) -> tuple[bool, str | None, bool]:
             [*_ADDITIONAL_SENSITIVE_DATA_RE.finditer(segment), *INBOX_AUTH_CODE_TERM_RE.finditer(segment)],
             key=lambda match: (match.start(), match.end()),
         )
-        for action in _SENSITIVE_REQUEST_ACTION_RE.finditer(segment):
-            for item in items:
-                gap = max(0, item.start() - action.end(), action.start() - item.end())
-                if gap <= 90:
-                    affirmative = True
-                    evidence = segment[max(0, action.start() - 25):min(len(segment), item.end() + 20)].strip()
-                    break
-            if affirmative:
-                break
+        for action, item in _sensitive_request_pairs(segment):
+            if (ordinary_code_delivery
+                    and _DELIVERED_CODE_ITEM_RE.fullmatch(item.group(0).strip())
+                    and _DELIVERED_CODE_USAGE_ACTION_RE.search(action.group(0))
+                    and not _CODE_DISCLOSURE_ACTION_RE.search(action.group(0))):
+                continue
+            affirmative = True
+            evidence = segment[max(0, action.start()-25):min(len(segment), item.end()+20)].strip()
+            break
         if not affirmative:
             direct = _POC3_R4_DIRECT_REQUEST_RE.search(segment)
             if direct and items:
                 affirmative = True
-                evidence = segment[max(0, direct.start() - 15):min(len(segment), items[0].end() + 20)].strip()
+                evidence = segment[max(0, direct.start()-15):min(len(segment), items[0].end()+20)].strip()
         if affirmative:
             break
-
     conflict = bool(affirmative and completed)
     return (False, evidence, True) if conflict else (affirmative, evidence, False)
 
@@ -984,18 +1131,21 @@ def evaluate_r4(context: dict, existing_r4_evidence: bool | dict) -> dict:
 
 def _has_affirmative_additional_sensitive_information_request(text: str) -> bool:
     """Detect recipient requests for sensitive information using contextual proximity."""
+    ordinary_code_delivery = _is_ordinary_otp_delivery("", str(text or ""))
     for segment in _poc3_r4_segments(str(text or "")):
         if (_NEGATED_SENSITIVE_REQUEST_RE.search(segment)
                 or _EDUCATIONAL_CREDENTIAL_CONTEXT_RE.search(segment)):
             continue
-        actions = list(_SENSITIVE_REQUEST_ACTION_RE.finditer(segment))
-        items = list(_ADDITIONAL_SENSITIVE_DATA_RE.finditer(segment))
-        for action in actions:
-            if any(
-                max(0, item.start() - action.end(), action.start() - item.end()) <= 90
-                for item in items
-            ):
+        for action, item in _sensitive_request_pairs(segment, include_auth_codes=False):
+            delivered_code_use = bool(
+                ordinary_code_delivery
+                and _DELIVERED_CODE_ITEM_RE.fullmatch(item.group(0).strip())
+                and _DELIVERED_CODE_USAGE_ACTION_RE.search(action.group(0))
+                and not _CODE_DISCLOSURE_ACTION_RE.search(action.group(0))
+            )
+            if not delivered_code_use:
                 return True
+        items = list(_ADDITIONAL_SENSITIVE_DATA_RE.finditer(segment))
         for item in items:
             prefix_start = max(0, item.start() - 70)
             prefix = segment[prefix_start:item.start()]
@@ -1164,6 +1314,61 @@ def _has_legacy_coercive_account_threat(text: str) -> bool:
                 and coercive_pressure.search(text or ""))
 
 
+class _CoercionVisibleTextParser(HTMLParser):
+    """Extract human-visible text for coercion checks, excluding hidden markup."""
+
+    _SUPPRESSED_TAGS = {"head", "script", "style", "title", "noscript", "template"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._stack: list[tuple[str, bool]] = []
+        self._suppressed_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {str(name).casefold(): str(value or "") for name, value in attrs}
+        style = values.get("style", "")
+        suppress = bool(
+            tag.casefold() in self._SUPPRESSED_TAGS
+            or "hidden" in values
+            or values.get("aria-hidden", "").casefold() == "true"
+            or re.search(r"(?:display\s*:\s*none|visibility\s*:\s*hidden|mso-hide\s*:\s*all)", style, re.I)
+        )
+        self._stack.append((tag.casefold(), suppress))
+        if suppress:
+            self._suppressed_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        wanted = tag.casefold()
+        for index in range(len(self._stack) - 1, -1, -1):
+            if self._stack[index][0] == wanted:
+                removed = self._stack[index:]
+                self._stack = self._stack[:index]
+                self._suppressed_depth = max(
+                    0, self._suppressed_depth - sum(1 for _, suppressed in removed if suppressed)
+                )
+                break
+
+    def handle_data(self, data: str) -> None:
+        if not self._suppressed_depth and data.strip():
+            self.parts.append(data.strip())
+
+def _coercion_visible_text(value: str) -> str:
+    """Return visible text, so CSS/hidden markup cannot supply threat words."""
+    source = html.unescape(str(value or ""))
+    if not re.search(
+        r"</?(?:html|body|head|style|script|table|tr|td|div|p|span|a|section|article|template)\b",
+        source,
+        re.I,
+    ):
+        return re.sub(r"\s+", " ", source).strip()
+    parser = _CoercionVisibleTextParser()
+    try:
+        parser.feed(source)
+    except Exception:
+        return ""
+    return re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
+
 def _has_coercive_account_threat(text: str) -> bool:
     """Recognize account consequences linked to coercive pressure or action."""
     content = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", _r2_primary_content(str(text or "")))
@@ -1207,7 +1412,7 @@ _ACCOUNT_ACTION_CONSEQUENCE_LINK_RE = re.compile(
 
 def _has_coercive_account_consequence_tied_to_action(text: str) -> bool:
     """Require an account consequence and recipient-directed action in nearby text."""
-    content = _r2_primary_content(text or "")
+    content = _r2_primary_content(_coercion_visible_text(text or ""))
     # Corpus messages sometimes concatenate sentence starts without a space.
     content = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", content)
     segments = [
@@ -1225,12 +1430,15 @@ def _has_coercive_account_consequence_tied_to_action(text: str) -> bool:
             and _has_recipient_directed_security_action(window)
         ):
             continue
+        if (_PROTECTIVE_TRANSACTION_GUIDANCE_RE.search(window)
+                or _SECURITY_AWARENESS_EXAMPLE_RE.search(window)
+                or _EDUCATIONAL_CREDENTIAL_CONTEXT_RE.search(window)):
+            continue
         # Require explicit conditional/consequence language even when both
         # elements share a sentence, so incidental co-occurrence is not enough.
         if _ACCOUNT_ACTION_CONSEQUENCE_LINK_RE.search(window):
             return True
     return False
-
 
 _REVIEW_ACCOUNT_CONTEXT_RE = re.compile(
     r"\b(?:account|mailbox|e-mail|email|mail|profile|login|log\s?in|"
@@ -1261,6 +1469,7 @@ _REVIEW_ACCOUNT_THREAT_RE = re.compile(
 )
 _PROTECTIVE_TRANSACTION_GUIDANCE_RE = re.compile(
     r"\b(?:if\s+(?:this\s+)?(?:wasn't|was\s+not|isn't|is\s+not)\s+you|"
+    r"if\s+you\s+do\s+not\s+recognize\s+(?:this|the)\s+(?:transaction|payment|activity)|"
     r"if\s+(?:you\s+)?did\s+not\s+(?:make|authorize|recognize)|"
     r"if\s+not\s+(?:done|initiated|authorized)\s+by\s+you|"
     r"to\s+report\s+(?:this\s+)?(?:transaction|fraud|activity)|"
@@ -1285,7 +1494,7 @@ def _has_contextual_coercive_account_action(text: str) -> bool:
     grammatical forms; it does not add confirmed-phishing evidence. Protective
     transaction-reporting instructions and educational examples are excluded.
     """
-    content = _r2_primary_content(text or "")
+    content = _r2_primary_content(_coercion_visible_text(text or ""))
     content = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", content)
     segments = [
         part.strip() for part in re.split(r"(?<=[.!?])\s+|\r?\n+", content)
@@ -1304,9 +1513,9 @@ def _has_contextual_coercive_account_action(text: str) -> bool:
                 or _SECURITY_AWARENESS_EXAMPLE_RE.search(window)
                 or _EDUCATIONAL_CREDENTIAL_CONTEXT_RE.search(window)):
             continue
-        return True
+        if _has_coercive_account_consequence_tied_to_action(window):
+            return True
     return False
-
 
 def _has_untrusted_action_destination(urls: list[dict]) -> bool:
     """Treat concrete deceptive/risky URL indicators as untrusted; ignore long queries alone."""
@@ -1612,6 +1821,37 @@ def _r2_link_action_context(item: dict, text: str) -> bool:
     return False
 
 
+def _r2_security_sensitive_action_context(item: dict, text: str) -> bool:
+    """Require the specific link and a security-sensitive account action in one clause.
+
+    A third-party tracker or destination is common in ordinary campaigns. A
+    domain difference is therefore an R2 clue only when the same recipient-
+    directed clause asks for a security-sensitive account or credential action.
+    This does not authenticate or trust a redirect destination.
+    """
+    if not _r2_link_action_context(item, text):
+        return False
+    content = _r2_primary_content(str(text or ""))
+    destination = str(item.get("destination") or item.get("url") or "").strip()
+    try:
+        host = (urlsplit(destination).hostname or "").casefold().rstrip(".")
+    except ValueError:
+        host = ""
+    link_tokens = [str(item.get("display_text") or "").strip(), destination, host]
+    link_tokens = [token.casefold() for token in link_tokens if token]
+    # Split only at punctuation followed by whitespace so periods inside URL
+    # host names are not mistaken for sentence boundaries.
+    for clause in re.split(r"(?<=[.!?])\s+|\r?\n+", content):
+        clause_folded = clause.casefold()
+        linked_here = any(token in clause_folded for token in link_tokens)
+        if (linked_here
+                and _R2_SECURITY_SENSITIVE_ACTION_RE.search(clause)
+                and _R2_DIRECTION_RE.search(clause)):
+            return True
+    return False
+
+
+
 def _poc3_evidence_rules(*, subject: str, body: str, sender: str, sender_domain: str,
                          urls: list[dict], auth: dict, headers: dict,
                          strict_auth_aligned: bool | None = None,
@@ -1640,7 +1880,7 @@ def _poc3_evidence_rules(*, subject: str, body: str, sender: str, sender_domain:
     if action_request and organization:
         action_link_domains = [
             domain for item in urls
-            if isinstance(item, dict) and _r2_link_action_context(item, text)
+            if isinstance(item, dict) and _r2_security_sensitive_action_context(item, text)
             for domain in _r2_destination_domains(item)
         ]
         mismatches = sorted({domain for domain in action_link_domains
@@ -1703,16 +1943,18 @@ def _poc3_evidence_rules(*, subject: str, body: str, sender: str, sender_domain:
     auth_failure = any(auth.get(method) in {"fail", "softfail", "permerror", "temperror"}
                        for method in ("spf", "dkim", "dmarc"))
     auth_conflict = auth_failure or auth.get("alignment") == "mismatch"
-    coercive_context = bool(re.search(
-        r"\b(?:suspend|suspended|block|blocked|disable|disabled|close|closed|restrict|restricted|"
-        r"terminate|immediately|within\s+\d+\s+hours|failure\s+to\s+act|urgent)\b", text, re.I
-    )) or _has_coercive_account_threat(text)
+    coercive_request_context = _poc3_r4_request_pressure_related(text)
+    application_login_instruction = _poc3_r4_is_application_login_instruction(text)
+    contextual_credential_evidence = bool(
+        credential_evidence
+        and (not application_login_instruction or coercive_request_context)
+    )
     has_action_destination = any(
         isinstance(item, dict)
         and bool(str(item.get("destination") or item.get("url") or "").strip())
         for item in urls
     )
-    has_coercive_account_threat = _has_coercive_account_threat(text)
+    has_coercive_account_threat = coercive_request_context
     if (
         credential_evidence
         and has_action_destination
@@ -1725,11 +1967,7 @@ def _poc3_evidence_rules(*, subject: str, body: str, sender: str, sender_domain:
         rules.append({"id": "POC3_OTP_HARVESTING", "reason":
                       "An OTP disclosure request uses a reply or untrusted destination and is corroborated by credential-harvesting or coercive account-threat evidence."})
 
-    sensitive_item_count = len(set(re.findall(
-        r"\b(?:otp|one[- ]time\s+(?:password|code)|pin|cvv|password|passcode|"
-        r"recovery\s+code|credentials|login\s+details|card\s+(?:number|details)|bank\s+details)\b",
-        text, re.I,
-    )))
+    sensitive_item_count = _poc3_r4_sensitive_item_count(text)
 
     # R4 confirms a direct attempt to obtain a secret from the recipient, or
     # a credential action paired with coercion and independent deception.
@@ -1739,8 +1977,8 @@ def _poc3_evidence_rules(*, subject: str, body: str, sender: str, sender_domain:
         (credential_handoff and (not otp_request_without_additional_sensitive_data or otp_phishing))
         or (credential_evidence and suspicious_destination
             and (not otp_request_without_additional_sensitive_data or otp_phishing))
-        or (credential_evidence and coercive_context and auth_conflict)
-        or (credential_evidence and coercive_context and sensitive_item_count >= 2)
+        or (contextual_credential_evidence and coercive_request_context and auth_conflict)
+        or (contextual_credential_evidence and coercive_request_context and sensitive_item_count >= 2)
     ):
         rules.append({"id": "POC3_R4", "reason":
                       "Message requests sensitive credentials directly or pairs a credential action with a suspicious destination or corroborated coercion/identity conflict."})
@@ -2377,17 +2615,10 @@ def classify_email(evidence: dict) -> dict:
         and (item.get("clickable") is True or bool(item.get("url") or item.get("destination")))
         for item in urls
     )
-    coercive_security_action = bool(re.search(
-        r"\b(?:suspend(?:ed|ing)?|suspens(?:ion|ions)|block(?:ed)?|disable(?:d)?|close(?:d)?|"
-        r"restrict(?:ed|ion)?|terminate(?:d)?|prevent\s+(?:account\s+)?closure|"
-        r"immediately|failure\s+to\s+act)\b",
-        text,
-        re.I,
-    ))
     corroborated_credential_deception = bool(
         credential_request
         and has_action_destination
-        and coercive_security_action
+        and _poc3_r4_request_pressure_related(text)
     )
     confirmed_phishing = bool(
         known_malicious
@@ -3057,7 +3288,7 @@ def classify_email(evidence: dict) -> dict:
         "POC3_R2" in rule_ids and r2_organization
         and any(
             isinstance(item, dict)
-            and _r2_link_action_context(item, text)
+            and _r2_security_sensitive_action_context(item, text)
             and any(
                 _valid_domain(domain) and not _same_organization(domain, r2_organization)
                 for domain in _r2_destination_domains(item)
@@ -3071,39 +3302,22 @@ def classify_email(evidence: dict) -> dict:
         and _INSTITUTIONAL_CONTEXT_RE.search(sender_action_text)
         and _has_recipient_directed_security_action(sender_action_text)
     )
-    # Neither a generic POC2 Review nor a raw Spam margin is phishing-specific
-    # corroboration. Pair either with POC3 only when POC2 also found contextual
-    # unsolicited/promotional evidence; a POC2 rule that resolved a false
-    # positive is therefore not overridden by the raw model score.
-    p2_contextual_advertising_risk = bool(
-        p2_unsolicited
-        or (evidence.get("promotional_offer") is True
-            and evidence.get("call_to_action") is True)
-        or (p2_bulk and (
-            evidence.get("promotional_offer") is True
-            or evidence.get("call_to_action") is True
-        ))
-    )
-    p2_concern_signal = bool(
-        (p2_review_signal or p2_raw_spam_signal)
-        and p2_contextual_advertising_risk
-        and not spam_evidence_complete
-    )
+    # POC2 promotional/spam uncertainty is not phishing-specific corroboration.
+    # Its independent promotional Review path remains in the ordered routing chain.
     # Authentication failure/misalignment is a useful warning, but it is
     # not phishing-specific evidence by itself. Pair the model warning only
     # with a supported identity-claim conflict or action-link/sender signal.
     independent_identity_signal = bool(brand_spoof)
     corroborated_weak_security_candidate = bool(
         (destination_signal and (
-            sender_signal or p3_prediction == "phishing" or p2_concern_signal
+            sender_signal or p3_prediction == "phishing"
             or independent_identity_signal
         ))
         or (sender_signal and (
-            destination_signal or p3_prediction == "phishing" or p2_concern_signal
+            destination_signal or p3_prediction == "phishing"
             or independent_identity_signal
         ))
         or (p3_prediction == "phishing" and independent_identity_signal)
-        or (p3_prediction == "phishing" and p2_concern_signal)
     )
     purpose_cue = bool(
         primary_purpose_signal
@@ -3520,34 +3734,6 @@ def classify_email(evidence: dict) -> dict:
             "routing_explanation": (
                 "A phishing prediction coincides with an unresolved recipient-directed financial action; "
                 "review is needed, but confirmation evidence is insufficient."
-            ),
-        }
-    elif p3_model_only and p2_review_signal:
-        return {
-            "classification": "Review",
-            "classification_rule_id": "CLASSIFY_POC3_POC2_UNRESOLVED_REVIEW",
-            "routing_reason_code": "CLASSIFY_POC3_POC2_UNRESOLVED_REVIEW",
-            "explanation": (
-                "POC3 predicts phishing and POC2 remains uncertain. "
-                "The combined evidence warrants manual review, not a confirmed threat verdict."
-            ),
-            "routing_explanation": (
-                "Both models raise unresolved concerns. "
-                "This message requires review before a final decision."
-            ),
-        }
-    elif p3_model_only:
-        return {
-            "classification": "Safe",
-            "classification_rule_id": "CLASSIFY_POC3_ONLY_UNCORROBORATED",
-            "routing_reason_code": "CLASSIFY_POC3_ONLY_UNCORROBORATED",
-            "explanation": (
-                "POC3 predicts phishing, but no independent security evidence "
-                "supports escalating this message."
-            ),
-            "routing_explanation": (
-                "POC3 predicts phishing, but no independent security evidence "
-                "supports escalating this message."
             ),
         }
     elif ordinary_otp:

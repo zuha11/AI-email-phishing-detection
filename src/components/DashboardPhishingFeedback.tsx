@@ -39,8 +39,12 @@ export default function DashboardPhishingFeedback({ emailId, subject }: Props) {
         throw new Error(result.error || result.message || "Feedback submission failed.");
       }
 
-      setMessage("Feedback submitted successfully.");
+      setMessage("Feedback submitted successfully!");
       setComment("");
+      window.setTimeout(() => {
+        setOpen(false);
+        window.dispatchEvent(new CustomEvent("phishsense-open-inbox"));
+      }, 900);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not submit feedback.");
     } finally {

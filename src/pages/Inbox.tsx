@@ -1,6 +1,6 @@
 import { API_BASE } from "../api";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Search,
   RefreshCw,
@@ -33,6 +33,7 @@ export type InboxEmail = {
   preview: string;
   time: string;
   status: SecurityStatus;
+  classification?: "Safe" | "Spam" | "Phishing" | "Review" | "Pending";
   phishingStatus?: "Phishing" | "Legitimate" | "Review" | "Unclassified";
   reviewRequired?: boolean;
   body?: string;
@@ -47,7 +48,11 @@ type Draft = {
   updated_at: string;
 };
 
+const DRAFT_CACHE_TTL_MS = 30_000;
+const draftsByUser = new Map<string, { drafts: Draft[]; updatedAt: number }>();
+
 type InboxProps = {
+  userId?: string;
   emails: InboxEmail[];
   loading: boolean;
   error: string;
@@ -69,6 +74,7 @@ function readIds(key: string): string[] {
 }
 
 export default function Inbox({
+  userId,
   emails,
   loading,
   error,
@@ -84,7 +90,7 @@ export default function Inbox({
   const [filterOpen, setFilterOpen] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
 
-  const [drafts, setDrafts] = useState<Draft[]>([]);
+  const [drafts, setDrafts] = useState<Draft[]>(() => userId ? draftsByUser.get(userId)?.drafts ?? [] : []);
   const [draftsLoading, setDraftsLoading] = useState(false);
   const [draftId, setDraftId] = useState<string | null>(null);
   const [recipient, setRecipient] = useState("");
@@ -94,8 +100,15 @@ export default function Inbox({
   const [composeMessage, setComposeMessage] = useState("");
   const [composeError, setComposeError] = useState("");
 
-  const loadDrafts = async () => {
-    setDraftsLoading(true);
+  const loadDrafts = useCallback(async (forceRefresh = false) => {
+    const cached = userId ? draftsByUser.get(userId) : undefined;
+    const cacheIsFresh = Boolean(
+      cached && Date.now() - cached.updatedAt < DRAFT_CACHE_TTL_MS
+    );
+
+    if (cached) setDrafts(cached.drafts);
+    if (!forceRefresh && cacheIsFresh) return;
+    if (!cached) setDraftsLoading(true);
 
     try {
       const response = await fetch(`${API_BASE}/api/mail/drafts`, {
@@ -109,17 +122,20 @@ export default function Inbox({
         throw new Error(data.message || "Could not load drafts.");
       }
 
-      setDrafts(Array.isArray(data.drafts) ? data.drafts : []);
+      const nextDrafts = Array.isArray(data.drafts) ? data.drafts : [];
+      setDrafts(nextDrafts);
+      if (userId) draftsByUser.set(userId, { drafts: nextDrafts, updatedAt: Date.now() });
     } catch (err) {
       console.error("Draft loading failed:", err);
     } finally {
       setDraftsLoading(false);
     }
-  };
+  }, [userId]);
 
   useEffect(() => {
-    void loadDrafts();
-  }, []);
+    const timer = window.setTimeout(() => { void loadDrafts(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadDrafts]);
 
   useEffect(() => {
     const updateStars = () => setStarred(readIds(STARRED_KEY));
@@ -231,7 +247,7 @@ export default function Inbox({
         throw new Error(data.message || "Could not save draft.");
       }
 
-      await loadDrafts();
+      await loadDrafts(true);
       setComposeMessage("Draft saved successfully.");
       setDraftId(data.draft.id);
       setFolder("Drafts");
@@ -279,7 +295,7 @@ export default function Inbox({
         throw new Error(data.message || "Email could not be sent.");
       }
 
-      await loadDrafts();
+      await loadDrafts(true);
       setComposeMessage("Email sent successfully through Gmail.");
       setComposeOpen(false);
       setDraftId(null);
@@ -311,7 +327,7 @@ export default function Inbox({
         throw new Error(data.message || "Could not delete draft.");
       }
 
-      await loadDrafts();
+      await loadDrafts(true);
     } catch (err) {
       console.error("Draft deletion failed:", err);
     }
@@ -352,7 +368,7 @@ export default function Inbox({
     }
 
     if (emailFilter === "Phishing") {
-      return folderEmails.filter((email) => email.phishingStatus === "Phishing");
+      return folderEmails.filter((email) => email.classification === "Phishing");
     }
 
     return folderEmails.filter((email) => email.status === emailFilter);
@@ -398,7 +414,7 @@ export default function Inbox({
     inbox: activeEmails.length,
     starred: activeEmails.filter((email) => starred.includes(email.id)).length,
     drafts: drafts.length,
-    bin: trashed.length,
+    bin: emails.filter((email) => trashed.includes(email.id)).length,
   };
 
   if (selected) {
@@ -688,7 +704,6 @@ export default function Inbox({
             >
               <SlidersHorizontal size={16} />
               Filter
-              <span>âŒ„</span>
             </button>
 
             {filterOpen && (
@@ -800,30 +815,10 @@ export default function Inbox({
                 </span>
               ) : (
                 <>
-                  <span className={`inbox-status ${
-                    String(email.phishingStatus ?? "").toLowerCase() === "phishing"
-                      ? "phishing"
-                      : email.reviewRequired === true ||
-                          String(email.phishingStatus ?? "").toLowerCase() === "review"
-                        ? "review"
-                        : email.status.toLowerCase()
-                  }`}>
-                    {String(email.phishingStatus ?? "").toLowerCase() === "phishing" ? (
-                      <AlertTriangle size={12} />
-                    ) : email.reviewRequired === true ||
-                        String(email.phishingStatus ?? "").toLowerCase() === "review" ? (
-                      <AlertTriangle size={12} />
-                    ) : email.status === "Safe" ? (
-                      <ShieldCheck size={12} />
-                    ) : email.status === "Spam" ? (
-                      <AlertTriangle size={12} />
-                    ) : null}
-                    {String(email.phishingStatus ?? "").toLowerCase() === "phishing"
-                      ? "Phishing"
-                      : email.reviewRequired === true ||
-                          String(email.phishingStatus ?? "").toLowerCase() === "review"
-                        ? "Review"
-                        : email.status}
+                  <span className={`inbox-status ${(email.classification ?? "Pending").toLowerCase()}`}>
+                    {email.classification === "Safe" ? <ShieldCheck size={12} /> :
+                      email.classification === "Spam" || email.classification === "Phishing" || email.classification === "Review" ? <AlertTriangle size={12} /> : null}
+                    {email.classification ?? "Analysis pending"}
                   </span>
 
                   <span className="inbox-status">

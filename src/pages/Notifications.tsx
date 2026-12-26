@@ -17,6 +17,7 @@ type NotificationEmail = {
   body?: string;
   time: string;
   status: "Safe" | "Spam" | "Unclassified";
+  classification?: "Safe" | "Spam" | "Phishing" | "Review" | "Pending";
   phishingStatus?: "Phishing" | "Legitimate" | "Review" | "Unclassified";
   poc3Decision?: "Phishing" | "Legitimate" | "Review" | "Unclassified";
   reviewRequired?: boolean;
@@ -31,6 +32,15 @@ type NotificationItem = {
   description: string;
   priority: "High" | "Medium" | "Low";
   kind: "phishing" | "review" | "spam" | "flooding";
+};
+
+type POC7CacheThreat = {
+  id?: string | number;
+  emailId?: string | number;
+  type?: string;
+  riskLevel?: string;
+  reason?: string;
+  riskScore?: number;
 };
 
 type Props = {
@@ -74,7 +84,7 @@ export default function Notifications({
   }, [storageKey]);
 
 
-  // Reuse saved POC6 results instead of rescanning the inbox on every visit.
+  // Reuse this account's POC7 Candidate4 cache; do not read the legacy POC6 flood cache.
   useEffect(() => {
     if (!userId) {
       setFloodingResults([]);
@@ -83,60 +93,46 @@ export default function Notifications({
     }
 
     try {
-      const raw = localStorage.getItem(
-        `smartmail_poc6_results_user_${userId}`
-      );
-      const saved = raw ? JSON.parse(raw) : null;
-      const cachedThreats = Array.isArray(saved?.threats)
-        ? saved.threats
-        : [];
+      const raw = localStorage.getItem(`smartmail_poc7_results_user_${userId}`);
+      const saved: unknown = raw ? JSON.parse(raw) : [];
+      const cachedThreats: POC7CacheThreat[] = Array.isArray(saved) ? saved : [];
+      const results: NotificationItem[] = cachedThreats.flatMap((threat) => {
+        if (String(threat.type || "").toUpperCase() !== "FLOODING") return [];
 
-      const results: NotificationItem[] = cachedThreats.flatMap(
-        (threat: any) => {
-          if (String(threat.type || "").toUpperCase() !== "FLOODING") {
-            return [];
-          }
+        const storedId = threat.emailId ?? threat.id;
+        const emailId = storedId == null
+          ? ""
+          : String(storedId).replace(/^POC7-/, "");
+        if (!emailId) return [];
+        const originalEmail = emails.find((email) => String(email.id) === emailId);
+        if (!originalEmail) return [];
 
-          const originalEmail = emails.find((email) => {
-            const idMatches =
-              threat.emailId != null &&
-              String(email.id) === String(threat.emailId);
+        const risk = String(threat.riskLevel || "").trim().toUpperCase();
+        if (risk !== "HIGH" && risk !== "MEDIUM") return [];
 
-            const sender = String(email.sender || "").toLowerCase();
-            const threatSender = String(threat.email || threat.sender || "").toLowerCase();
-
-            return idMatches || (threatSender !== "" && sender === threatSender);
-          });
-
-          if (!originalEmail) return [];
-
-          const risk = String(threat.riskLevel || "").toUpperCase();
-          if (risk !== "HIGH" && risk !== "MEDIUM") return [];
-
-          return [{
-            id: `${String(threat.emailId ?? threat.id)}:flooding`,
-            email: originalEmail,
-            title: "Email flooding detected",
-            description: `${threat.reason || "Repeated email activity detected."} Risk score: ${threat.riskScore ?? "N/A"}/100.`,
-            priority: risk === "HIGH" ? "High" : "Medium",
-            kind: "flooding",
-          }];
-        }
-      );
+        return [{
+          id: `${emailId}:poc7-flooding`,
+          email: originalEmail,
+          title: "Email flooding detected",
+          description: `${threat.reason || "Repeated email activity detected."} Risk score: ${threat.riskScore ?? "N/A"}/100.`,
+          priority: risk === "HIGH" ? "High" : "Medium",
+          kind: "flooding",
+        }];
+      });
 
       setFloodingResults(results);
       setFloodingError("");
     } catch (err) {
-      console.error("Could not load saved POC6 notifications:", err);
+      console.error("Could not load saved POC7 notifications:", err);
       setFloodingResults([]);
-      setFloodingError("Could not load saved flooding alerts.");
+      setFloodingError("Could not load saved POC7 flooding alerts.");
     }
   }, [emails, userId]);
   const notifications = useMemo<NotificationItem[]>(() => {
     return emails.flatMap((email) => {
       const items: NotificationItem[] = [];
 
-      if (email.phishingStatus === "Phishing") {
+      if (email.classification === "Phishing") {
         items.push({
           id: `${email.id}:phishing`,
           email,
@@ -147,7 +143,7 @@ export default function Notifications({
         });
       }
 
-      if (email.phishingStatus === "Review") {
+      if (email.classification === "Review") {
         items.push({
           id: `${email.id}:review`,
           email,
@@ -161,7 +157,7 @@ export default function Notifications({
         });
       }
 
-      if (email.status === "Spam") {
+      if (email.classification === "Spam") {
         items.push({
           id: `${email.id}:spam`,
           email,
@@ -323,7 +319,7 @@ export default function Notifications({
           <p style={{ color: "#ef4444" }}>{error}</p>
         )}
         {floodingError && (
-          <p style={{ color: "#f59e0b" }}>POC6 alert scan: {floodingError}</p>
+          <p style={{ color: "#f59e0b" }}>POC7 flooding notifications: {floodingError}</p>
         )}
 
         {!isLoading && !error && visibleNotifications.length === 0 && (

@@ -22,6 +22,8 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google.oauth2 import id_token
 from google_auth_oauthlib.flow import Flow
+import httplib2
+from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
@@ -37,8 +39,14 @@ load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
 TOKEN_DB = os.path.join(BASE_DIR, "gmail_oauth_tokens.sqlite3")
 
-GOOGLE_CLIENT_ID = os.getenv("GMAIL_GOOGLE_CLIENT_ID", "").strip()
-GOOGLE_CLIENT_SECRET = os.getenv("GMAIL_GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_CLIENT_ID = (
+    os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    or os.getenv("GMAIL_GOOGLE_CLIENT_ID", "").strip()
+)
+GOOGLE_CLIENT_SECRET = (
+    os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
+    or os.getenv("GMAIL_GOOGLE_CLIENT_SECRET", "").strip()
+)
 
 GOOGLE_REDIRECT_URI = os.getenv(
     "GOOGLE_REDIRECT_URI",
@@ -720,19 +728,29 @@ def get_gmail_status(user_id):
         return {
             "connected": False,
             "gmail_address": None,
+            "reauthorization_required": False,
         }
 
-    credentials = _load_credentials(user_id)
-
-    if not credentials:
+    saved_address = _get_saved_gmail_address(user_id)
+    if not saved_address:
         return {
             "connected": False,
             "gmail_address": None,
+            "reauthorization_required": False,
+        }
+
+    credentials = _load_credentials(user_id)
+    if not credentials:
+        return {
+            "connected": False,
+            "gmail_address": saved_address,
+            "reauthorization_required": True,
         }
 
     return {
         "connected": True,
-        "gmail_address": _get_saved_gmail_address(user_id),
+        "gmail_address": saved_address,
+        "reauthorization_required": False,
     }
 
 
@@ -1225,57 +1243,51 @@ def fetch_email_bodies_for_user(user_id, email_ids):
             return results
         raise RuntimeError("Gmail is not connected.")
 
-    # Sequential requests avoid the previous burst of Gmail API calls.
-    for email_id in missing_ids:
+    # Controlled Gmail batch retrieval; keep requests bounded and user-scoped.
+    quota_reached = False
+    batch_size = 20
+
+    def _handle_body_response(request_id, response, exception):
+        nonlocal quota_reached
+
+        if exception is not None:
+            if isinstance(exception, HttpError) and _is_gmail_quota_error(exception):
+                quota_reached = True
+                _set_gmail_quota_cooldown(user_id)
+            else:
+                logger.warning("Body fetch failed for %s: %s", request_id, exception)
+            return
+
         try:
-            message = service.users().messages().get(
+            formatted = _format_email(response, include_body=True)
+            if not _has_email_body(formatted):
+                return
+            results[request_id] = formatted
+            _save_email_body_cache_item(user_id, request_id, formatted)
+        except Exception:
+            logger.exception("Could not process email body %s.", request_id)
+
+    for offset in range(0, len(missing_ids), batch_size):
+        if quota_reached or _gmail_quota_cooldown_active(user_id):
+            break
+
+        batch_ids = missing_ids[offset:offset + batch_size]
+        batch_request = service.new_batch_http_request(callback=_handle_body_response)
+        for email_id in batch_ids:
+            request = service.users().messages().get(
                 userId="me",
                 id=email_id,
                 format="full",
-            ).execute()
-
-            formatted = _format_email(
-                message,
-                include_body=True,
             )
+            batch_request.add(request, request_id=email_id)
 
-            # Do not return or cache a message without readable content.
-            if not _has_email_body(formatted):
-                logger.warning(
-                    "Message %s returned no readable body.",
-                    email_id,
-                )
-                continue
-
-            results[email_id] = formatted
-
-            _save_email_body_cache_item(
-                user_id,
-                email_id,
-                formatted,
-            )
-
-        except HttpError as exc:
-            if _is_gmail_quota_error(exc):
-                logger.warning(
-                    "Gmail quota reached for user %s. "
-                    "Stopping body retrieval after %s successful results.",
-                    user_id,
-                    len(results),
-                )
+        try:
+            batch_request.execute()
+        except Exception as exc:
+            if isinstance(exc, HttpError) and _is_gmail_quota_error(exc):
                 _set_gmail_quota_cooldown(user_id)
                 break
-
-            logger.exception(
-                "Could not retrieve body for message %s.",
-                email_id,
-            )
-
-        except Exception:
-            logger.exception(
-                "Unexpected body retrieval error for message %s.",
-                email_id,
-            )
+            logger.exception("Gmail body batch failed for user %s.", user_id)
 
     logger.info(
         "Body fetch user %s: %s usable bodies from %s requested IDs.",
@@ -1291,6 +1303,14 @@ def fetch_email_bodies_for_user(user_id, email_ids):
 # SEND EMAIL
 # ============================================================
 
+class GmailConnectionMissingError(RuntimeError):
+    """The application user has no connected Gmail account."""
+
+
+class GmailReauthorizationRequiredError(RuntimeError):
+    """The saved Gmail connection can no longer authorize API requests."""
+
+
 def send_gmail_message_for_user(
     user_id,
     to,
@@ -1305,10 +1325,15 @@ def send_gmail_message_for_user(
     if not to:
         raise ValueError("A recipient email address is required.")
 
-    service = get_gmail_service(user_id)
+    saved_address = _get_saved_gmail_address(user_id)
+    if not saved_address:
+        raise GmailConnectionMissingError("Gmail is not connected.")
 
+    service = get_gmail_service(user_id)
     if not service:
-        raise RuntimeError("Gmail is not connected.")
+        raise GmailReauthorizationRequiredError(
+            "Gmail authorization is unavailable or expired. Reconnect Gmail."
+        )
 
     message = EmailMessage()
     message["To"] = to
@@ -1321,15 +1346,21 @@ def send_gmail_message_for_user(
         message["Bcc"] = bcc
 
     message.set_content(body or "")
-
     encoded_message = base64.urlsafe_b64encode(
         message.as_bytes()
     ).decode("utf-8")
 
-    return service.users().messages().send(
-        userId="me",
-        body={"raw": encoded_message},
-    ).execute()
+    try:
+        return service.users().messages().send(
+            userId="me",
+            body={"raw": encoded_message},
+        ).execute()
+    except HttpError as exc:
+        if getattr(getattr(exc, "resp", None), "status", None) == 401:
+            raise GmailReauthorizationRequiredError(
+                "Gmail authorization expired. Reconnect Gmail."
+            ) from exc
+        raise
 
 
 # ============================================================
@@ -1562,10 +1593,19 @@ def register_gmail_oauth_routes(app, get_user_id):
 
             credentials = flow.credentials
 
+            ca_bundle = (
+                os.getenv("REQUESTS_CA_BUNDLE", "").strip()
+                or os.getenv("SSL_CERT_FILE", "").strip()
+            )
+            if ca_bundle and not os.path.isfile(ca_bundle):
+                raise RuntimeError("Configured HTTPS CA bundle is unavailable.")
+
+            gmail_http = httplib2.Http(ca_certs=ca_bundle or None)
+            authorized_http = AuthorizedHttp(credentials, http=gmail_http)
             service = build(
                 "gmail",
                 "v1",
-                credentials=credentials,
+                http=authorized_http,
                 cache_discovery=False,
             )
 

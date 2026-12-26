@@ -1,0 +1,43 @@
+{
+    "format": "PhishSense POC7 Candidate 4 handover SHA-256 manifest",
+    "generated_utc": "2026-12-23T18:56:18.4046756Z",
+    "scope": "Every packaged file except this manifest itself",
+    "files": [
+        {
+            "path": "docs/HANDOVER.md",
+            "sha256": "015d268f80dde0b5324c41faf7026cc07c2f85c5e897dbc30532de7eb9ceee24"
+        },
+        {
+            "path": "docs/INTERFACE.md",
+            "sha256": "ff8a801e8d4512ec70fd1ae606f5c9596d184c71f3e6e17c5241b4d766711744"
+        },
+        {
+            "path": "src/pages/poc7_flooding_candidate3_20261223/candidate_impl.py",
+            "sha256": "a40961cd300b15e9d6099d1ab8f2b6e5cfc5aecace049c725b4e48aff3ebe83a"
+        },
+        {
+            "path": "src/pages/poc7_flooding_candidate4_20261223/candidate_impl.py",
+            "sha256": "e705abdd3351cbb7407d6da5185c00451fe178795632b1cc2e7bbc46f64b4ebe"
+        },
+        {
+            "path": "src/pages/poc7_flooding_candidate4_20261223/independent_validation.py",
+            "sha256": "9fa9d3a78446da42d93a8cffe39d8f5ed2c5c1f3c414a65b08c7fa2ab6a6c701"
+        },
+        {
+            "path": "src/pages/poc7_flooding_candidate4_20261223/scenarios.py",
+            "sha256": "293e98fc4b718d508df87d31b8b22b8b356b12c6904502d6b7571e0630f63044"
+        },
+        {
+            "path": "src/pages/poc7_flooding_candidate4_20261223/test_candidate4.py",
+            "sha256": "8dd06073feba408fa3f3f43c032d49f9a15af6a123ceba57b8b9ea758d738ea8"
+        },
+        {
+            "path": "src/pages/poc7_flooding_candidate4_20261223/test_independent_validation.py",
+            "sha256": "8392e9f8d449cb2e656991b1444a0bb2e00e3252560aae65163b65148699e717"
+        },
+        {
+            "path": "docs/DEFERRED_FEEDBACK_AND_TEST_WIRING.md",
+            "sha256": "3054fdd86c178282463e7f34396c2cbdac671191613ef0ade7e5cd7951dcf5a4"
+        }
+    ]
+}

@@ -1,12 +1,15 @@
-﻿import "./App.css";
-import { useEffect, useRef, useState } from "react";
+import "./App.css";
+import { API_BASE } from "./api";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
 import {
   LayoutDashboard,
   Inbox as InboxIcon,
   ShieldCheck,
-  Languages,
+  ScanSearch,
+  Brain,
+  ChartLine,
   FolderOpen,
   ShieldAlert,
   Settings,
@@ -15,20 +18,23 @@ import {
   Ban,
   AlertTriangle,
   ChevronRight,
-  Activity,
   Loader2,
   RefreshCw,
   ClipboardCheck,
 } from "lucide-react";
 
-import Inbox from "./pages/Inbox";
-import EmailDetection from "./pages/EmailDetection";
-import Categories from "./pages/Categories";
-import SpamPhishing from "./pages/SpamPhishing";
 import DashboardPhishingFeedback from "./components/DashboardPhishingFeedback";
-import SettingsPage from "./pages/Settings";
+import PhishingWarningBanner from "./components/PhishingWarningBanner";
+import { buildPhishingExplanation, sanitizeCachedPhishingExplanation, sanitizePhishingExplanationRecoveryStatus, updateOneCachedPhishingExplanation, updateOneCachedPhishingExplanationStatus, type PhishingExplanation, type PhishingExplanationRecoveryStatus } from "./utils/phishingExplanation";
+import type { POC4SourceEmail } from "./utils/poc4SafeEligibility";
 import LoginApp from "./pages/loginApp";
-import NotificationsPage from "./pages/Notifications";
+
+const Inbox = lazy(() => import("./pages/Inbox"));
+const EmailDetection = lazy(() => import("./pages/EmailDetection"));
+const Categories = lazy(() => import("./pages/Categories"));
+const SpamPhishing = lazy(() => import("./pages/SpamPhishing"));
+const SettingsPage = lazy(() => import("./pages/Settings"));
+const NotificationsPage = lazy(() => import("./pages/Notifications"));
 
 type DashboardView =
   | "Dashboard"
@@ -41,15 +47,22 @@ type DashboardView =
 
 type EmailStatus = "Safe" | "Spam" | "Unclassified";
 type PhishingStatus = "Phishing" | "Legitimate" | "Review" | "Unclassified";
+type FinalClassification = "Safe" | "Spam" | "Phishing" | "Review" | "Pending";
 
 export type SharedInboxEmail = {
   id: string;
   sender: string;
   address: string;
+  display_name?: string;
+  receiver?: string;
+  reply_to?: string;
+  html_body?: string;
   subject: string;
   preview: string;
   time: string;
   status: EmailStatus;
+  classification?: FinalClassification;
+  classificationVersion?: string;
   phishingStatus?: PhishingStatus;
   poc3Decision?: PhishingStatus;
   reviewRequired?: boolean;
@@ -59,16 +72,94 @@ export type SharedInboxEmail = {
   body?: string;
   unread?: boolean;
   headers?: Record<string, string>;
+  phishingExplanation?: PhishingExplanation;
+  phishingExplanationRecoveryStatus?: PhishingExplanationRecoveryStatus;
 };
 
 type SelectedEmail = SharedInboxEmail & {
-  classification?: "Safe" | "Spam" | "Phishing" | "Review";
   inbox_tab?: string | null;
   classification_rule_id?: string | null;
   classification_explanation?: string | null;
   routing_reason_code?: string | null;
   routing_explanation?: string | null;
 };
+
+function userFriendlyReviewExplanation(reviewReasons?: string[]): string | null {
+  const reasons = (reviewReasons ?? [])
+    .filter((reason): reason is string => typeof reason === "string")
+    .map((reason) => reason.trim().toLowerCase().replace(/\s+/g, " "));
+
+  for (const reason of reasons) {
+    if (reason.includes("unexpected prize claim combines required identity verification")) {
+      return "An unexpected prize message asks for identity verification and includes inconsistent sender or organizer information. Its legitimacy has not been confirmed.";
+    }
+    if (reason.includes("a prize claim requests sensitive information or requires identity verification")) {
+      return "The prize message requests sensitive information or identity verification, and the available evidence does not confirm its legitimacy.";
+    }
+    if (reason.includes("recipient consent or sender authorization remains unresolved")) {
+      return "The message appears promotional, but the available information does not confirm that it was requested or sent by an authorized source.";
+    }
+    if (reason.includes("genuine verification workflow affirmatively requests additional sensitive information")) {
+      return "The verification message also requests additional sensitive information. Confirm the request before responding.";
+    }
+    if (reason.includes("independent action-link, sender, authentication, or model signals")) {
+      return "The message has unresolved sender, authentication, or link concerns. Review it before taking action.";
+    }
+    if (reason.includes("contextually connected request for sensitive information")) {
+      return "The message includes a request for sensitive information that could not be verified. Confirm the request through a trusted channel before responding.";
+    }
+    if (reason.includes("ties an account restriction or loss consequence to a recipient-directed action")) {
+      return "The message connects an account restriction or possible loss to an action you are asked to take. Verify the request before acting.";
+    }
+    if (reason.includes("unresolved recipient-directed financial action")) {
+      return "The message includes an unresolved financial action. Verify it through a trusted channel before proceeding.";
+    }
+  }
+
+  return null;
+}
+
+function savePhishingExplanationForUser(userId: string, emailId: string, explanation: PhishingExplanation): boolean {
+  if (!userId || localStorage.getItem(getVersionKey(userId)) !== EMAIL_CACHE_VERSION) return false;
+  const cacheKey = getEmailCacheKey(userId);
+  const raw = localStorage.getItem(cacheKey);
+  if (!raw) return false;
+
+  try {
+    const parsed = JSON.parse(raw);
+    const updated = updateOneCachedPhishingExplanation(
+      parsed,
+      emailId,
+      EMAIL_CACHE_VERSION,
+      explanation,
+    );
+    if (!updated.updated) return false;
+    const cachedRecord = Array.isArray(updated.records)
+      ? updated.records.find((item) => item && typeof item === "object" && String((item as Record<string, unknown>).id ?? "") === emailId) as Record<string, unknown> | undefined
+      : undefined;
+    if (!cachedRecord || cachedRecord.manualSafeOverride === true
+        || normalizeFinalClassification(cachedRecord.classification) !== "Phishing") return false;
+    localStorage.setItem(cacheKey, JSON.stringify(updated.records));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function savePhishingExplanationStatusForUser(userId: string, emailId: string, status: PhishingExplanationRecoveryStatus): boolean {
+  if (!userId || localStorage.getItem(getVersionKey(userId)) !== EMAIL_CACHE_VERSION) return false;
+  const cacheKey = getEmailCacheKey(userId);
+  const raw = localStorage.getItem(cacheKey);
+  if (!raw) return false;
+  try {
+    const updated = updateOneCachedPhishingExplanationStatus(JSON.parse(raw), emailId, EMAIL_CACHE_VERSION, status);
+    if (!updated.updated) return false;
+    localStorage.setItem(cacheKey, JSON.stringify(updated.records));
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 type AuthenticatedUser = {
   id: string;
@@ -77,17 +168,32 @@ type AuthenticatedUser = {
   role: string;
 };
 
-const API_BASE = "https://127.0.0.1:5000";
-const EMAIL_CACHE_VERSION = "10";
+
+const EMAIL_CACHE_VERSION = "13";
+const PREVIOUS_EMAIL_CACHE_VERSION = "12";
 
 const getEmailCacheKey = (userId: string) =>
-  `smartmail_classified_emails_v10_user_${userId}`;
+  `smartmail_classified_emails_v12_user_${userId}`;
+
+const getPreviousEmailCacheKey = (userId: string) =>
+  `smartmail_classified_emails_v11_user_${userId}`;
 
 const getScanCacheKey = (userId: string) =>
   `smartmail_scan_results_user_${userId}`;
 
 const getVersionKey = (userId: string) =>
   `smartmail_classification_version_user_${userId}`;
+
+function hasLocalStorageKey(key: string): boolean {
+  try { return localStorage.getItem(key) !== null; } catch { return false; }
+}
+
+function readLocalStorageValue(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+const getCategoryRefreshKey = (userId: string) =>
+  `phishsense:categories:refresh-pending:${userId}`;
 
 const LEGACY_CACHE_KEYS = [
   "smartmail_classified_emails_v2",
@@ -97,23 +203,27 @@ const LEGACY_CACHE_KEYS = [
   "smartmail_classified_emails_v7",
   "smartmail_classified_emails_v8",
   "smartmail_classified_emails_v9",
+  "smartmail_classified_emails_v10",
   "smartmail_scan_results",
 ];
 
-function normalizeEmailStatus(value: unknown): EmailStatus {
-  const normalized = String(value ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/[_-]+/g, " ");
-
-  if (["safe", "ham", "legitimate", "non spam", "not spam"].includes(normalized)) {
-    return "Safe";
-  }
-
-  if (["spam", "junk"].includes(normalized)) {
-    return "Spam";
-  }
-
+function normalizeFinalClassification(value: unknown): FinalClassification {
+  const normalized = String(value ?? "").trim().toLowerCase();
+  if (normalized === "safe") return "Safe";
+  if (normalized === "spam") return "Spam";
+  if (normalized === "phishing") return "Phishing";
+  if (normalized === "review") return "Review";
+  return "Pending";
+}
+function statusForClassification(value: FinalClassification): EmailStatus {
+  if (value === "Safe") return "Safe";
+  if (value === "Spam") return "Spam";
+  return "Unclassified";
+}
+function phishingStatusForClassification(value: FinalClassification): PhishingStatus {
+  if (value === "Phishing") return "Phishing";
+  if (value === "Review") return "Review";
+  if (value === "Safe" || value === "Spam") return "Legitimate";
   return "Unclassified";
 }
 
@@ -147,47 +257,55 @@ function normalizePhishingStatus(value: unknown): PhishingStatus {
   return "Unclassified";
 }
 
-function readCachedEmails(userId: string): SelectedEmail[] {
+function readCachedEmails(
+  userId: string,
+  cacheKey = getEmailCacheKey(userId)
+): SelectedEmail[] {
   try {
-    const saved = localStorage.getItem(getEmailCacheKey(userId));
+    const saved = localStorage.getItem(cacheKey);
     if (!saved) return [];
-
     const parsed = JSON.parse(saved);
     if (!Array.isArray(parsed)) return [];
-
     const uniqueEmails = new Map<string, SelectedEmail>();
-
     for (const email of parsed) {
       if (!email || typeof email !== "object") continue;
-
       const id = String(email.id ?? "").trim();
       if (!id) continue;
-
+      const classification = normalizeFinalClassification(email.classification);
       uniqueEmails.set(id, {
-        id,
-        sender: String(email.sender ?? "Unknown Sender"),
+        id, sender: String(email.sender ?? "Unknown Sender"),
         address: String(email.address ?? ""),
         subject: String(email.subject ?? "(No subject)"),
         preview: String(email.preview ?? "").slice(0, 200),
-        time: String(email.time ?? ""),
-        unread: Boolean(email.unread),
-        status: normalizeEmailStatus(email.status),
-        phishingStatus: normalizePhishingStatus(email.phishingStatus),
+        time: String(email.time ?? ""), unread: Boolean(email.unread),
+        status: statusForClassification(classification), classification,
+        classificationVersion: typeof email.classificationVersion === "string" ? email.classificationVersion : undefined,
+        phishingStatus: phishingStatusForClassification(classification),
         poc3Decision: normalizePhishingStatus(email.poc3Decision),
         reviewRequired: email.reviewRequired === true,
         manualSafeOverride: email.manualSafeOverride === true,
         originalPhishingStatus: email.originalPhishingStatus ? normalizePhishingStatus(email.originalPhishingStatus) : undefined,
-        reviewReasons: Array.isArray(email.reviewReasons)
-          ? email.reviewReasons.map((reason: unknown) => String(reason))
-          : [],
+        reviewReasons: Array.isArray(email.reviewReasons) ? email.reviewReasons.map((reason: unknown) => String(reason)) : [],
+        phishingExplanation: sanitizeCachedPhishingExplanation(email.phishingExplanation),
+        phishingExplanationRecoveryStatus: sanitizePhishingExplanationRecoveryStatus(email.phishingExplanationRecoveryStatus),
       });
     }
-
     return Array.from(uniqueEmails.values());
   } catch (error) {
     console.error("Could not read this user's email cache:", error);
     return [];
   }
+}
+
+function readPreviousClassificationsAsPending(userId: string): SelectedEmail[] {
+  return readCachedEmails(userId, getPreviousEmailCacheKey(userId)).map((email) => {
+    if (email.manualSafeOverride) return { ...email, status: "Safe", classification: "Safe",
+      classificationVersion: EMAIL_CACHE_VERSION, phishingStatus: "Legitimate",
+      reviewRequired: false, reviewReasons: [] };
+    return { ...email, status: "Unclassified", classification: "Pending",
+      classificationVersion: PREVIOUS_EMAIL_CACHE_VERSION, phishingStatus: "Unclassified",
+      poc3Decision: "Unclassified", reviewRequired: false, reviewReasons: [] };
+  });
 }
 
 function saveCachedEmails(userId: string, emails: SelectedEmail[]) {
@@ -196,13 +314,6 @@ function saveCachedEmails(userId: string, emails: SelectedEmail[]) {
 
     for (const email of emails) {
       if (!email.id) continue;
-
-      if (
-        email.status === "Unclassified" &&
-        (email.phishingStatus ?? "Unclassified") === "Unclassified"
-      ) {
-        continue;
-      }
 
       uniqueEmails.set(email.id, email);
     }
@@ -217,10 +328,17 @@ function saveCachedEmails(userId: string, emails: SelectedEmail[]) {
       unread: Boolean(email.unread),
       status: email.status,
       phishingStatus: email.phishingStatus ?? "Unclassified",
-      classification: email.classification,
+      classification: email.classification ?? "Pending",
+      classificationVersion: email.manualSafeOverride ? EMAIL_CACHE_VERSION : email.classificationVersion ?? PREVIOUS_EMAIL_CACHE_VERSION,
       poc3Decision: email.poc3Decision ?? "Unclassified",
-      reviewRequired: email.reviewRequired === true,
+      reviewRequired: email.classification === "Review",
       reviewReasons: email.reviewReasons ?? [],
+      ...(email.classification === "Phishing" && email.phishingExplanation
+        ? { phishingExplanation: sanitizeCachedPhishingExplanation(email.phishingExplanation) }
+        : {}),
+      ...(email.classification === "Phishing" && email.phishingExplanationRecoveryStatus
+        ? { phishingExplanationRecoveryStatus: sanitizePhishingExplanationRecoveryStatus(email.phishingExplanationRecoveryStatus) }
+        : {}),
       manualSafeOverride: email.manualSafeOverride === true,
       originalPhishingStatus: email.originalPhishingStatus,
     }));
@@ -325,6 +443,7 @@ function App() {
   const [notificationError, setNotificationError] = useState("");
 
   const activeUserIdRef = useRef<string | null>(null);
+  const phishingExplanationRecoveryRef = useRef<Set<string>>(new Set());
 
   const classificationPromiseRef = useRef<{
     userId: string;
@@ -333,11 +452,26 @@ function App() {
 
   const getAuthenticatedUser =
     async (): Promise<AuthenticatedUser> => {
-      const response = await fetch(`${API_BASE}/api/auth/me`, {
-        method: "GET",
-        credentials: "include",
-        headers: { Accept: "application/json" },
-      });
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 30_000);
+      let response: Response;
+      let data: unknown;
+      try {
+        response = await fetch(`${API_BASE}/api/auth/me`, {
+          method: "GET",
+          credentials: "include",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        data = await response.json();
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new Error("Account verification timed out. Please try again.");
+        }
+        throw error;
+      } finally {
+        window.clearTimeout(timeout);
+      }
 
       if (!response.ok) {
         throw new Error(
@@ -345,11 +479,18 @@ function App() {
         );
       }
 
-      const data = await response.json();
-      const user = data?.user ?? data?.data?.user ?? data?.data ?? data;
+      const asRecord = (value: unknown): Record<string, unknown> =>
+        value && typeof value === "object" && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : {};
+      const dataRecord = asRecord(data);
+      const nestedData = asRecord(dataRecord.data);
+      const user = asRecord(
+        dataRecord.user ?? nestedData.user ?? dataRecord.data ?? data
+      );
 
       const rawId =
-        user?.user_id ?? user?.id ?? data?.user_id ?? data?.id;
+        user.user_id ?? user.id ?? dataRecord.user_id ?? dataRecord.id;
 
       if (
         rawId === undefined ||
@@ -362,29 +503,29 @@ function App() {
       }
 
       const firstName = String(
-        user?.first_name ?? user?.firstName ?? ""
+        user.first_name ?? user.firstName ?? ""
       ).trim();
 
       const lastName = String(
-        user?.last_name ?? user?.lastName ?? ""
+        user.last_name ?? user.lastName ?? ""
       ).trim();
 
       const fullName =
-        user?.full_name ??
-        user?.fullName ??
-        user?.name ??
-        user?.username ??
+        user.full_name ??
+        user.fullName ??
+        user.name ??
+        user.username ??
         [firstName, lastName].filter(Boolean).join(" ");
 
       const email = String(
-        user?.email ?? user?.email_address ?? data?.email ?? ""
+        user.email ?? user.email_address ?? dataRecord.email ?? ""
       ).trim();
 
       return {
         id: String(rawId),
         name: String(fullName ?? "").trim() || email || "User",
         email,
-        role: String(user?.role ?? "User"),
+        role: String(user.role ?? "User"),
       };
     };
 
@@ -397,6 +538,7 @@ function App() {
 
     if (!accountChanged) return;
 
+    phishingExplanationRecoveryRef.current.clear();
     setGmailEmails([]);
     setSelectedRecentEmail(null);
     setClassifiedEmails([]);
@@ -407,7 +549,10 @@ function App() {
 
     classificationPromiseRef.current = null;
 
-    const userCache = readCachedEmails(user.id);
+    const currentCache = readCachedEmails(user.id);
+    const userCache = hasLocalStorageKey(getEmailCacheKey(user.id))
+      ? currentCache
+      : readPreviousClassificationsAsPending(user.id);
     setClassifiedEmails(userCache);
     setGmailEmails(userCache);
     setHasLoadedEmails(userCache.length > 0);
@@ -499,9 +644,14 @@ function App() {
       const mappedEmail: SelectedEmail = {
         id,
         sender: String(
-          email.sender ?? email.sender_name ?? "Unknown Sender"
+          email.sender_name ?? email.sender ?? "Unknown Sender"
         ),
         address: String(email.address ?? email.sender_email ?? ""),
+        display_name: String(email.sender_name ?? email.display_name ?? ""),
+        receiver: String(email.receiver ?? email.to ?? ""),
+        reply_to: String(email.reply_to ?? email.replyTo ?? ""),
+        html_body: typeof email.html_body === "string" ? email.html_body : undefined,
+        headers: email.headers && typeof email.headers === "object" ? email.headers : undefined,
         subject: String(email.subject ?? "(No subject)"),
         preview: String(email.preview ?? ""),
         time: String(email.time ?? email.date ?? ""),
@@ -562,7 +712,11 @@ function App() {
     return {
       ...email,
       preview: details.preview ?? email.preview,
-      headers: details.headers && typeof details.headers === "object" ? details.headers : undefined,
+      headers: details.headers && typeof details.headers === "object" ? details.headers : email.headers,
+      display_name: String(details.sender_name ?? details.display_name ?? email.display_name ?? email.sender),
+      reply_to: String(details.reply_to ?? details.replyTo ?? email.reply_to ?? ""),
+      receiver: String(details.receiver ?? details.to ?? email.receiver ?? ""),
+      html_body: typeof details.bodyHtml === "string" ? details.bodyHtml : email.html_body,
       body:
         details.bodyText ??
         details.body ??
@@ -572,8 +726,8 @@ function App() {
     };
   };
 
-  // POC2 and POC3 remain independent.
-  // Existing backend endpoints and model rules are preserved.
+  // The combined analyzer runs POC2 and POC3 once and returns both model
+  // results alongside the authoritative routed classification.
   const classifyEmail = async (
     email: SelectedEmail,
     bodyText: string,
@@ -587,14 +741,29 @@ function App() {
     if (activeUserIdRef.current !== userId) return fullEmail;
 
     if (!bodyText.trim()) {
-      return fullEmail;
+      return {
+        ...fullEmail,
+        status: "Unclassified",
+        phishingStatus: "Unclassified",
+        classification: "Pending",
+        classificationVersion: EMAIL_CACHE_VERSION,
+        poc3Decision: "Unclassified",
+        reviewRequired: false,
+        reviewReasons: [],
+      };
     }
 
     const payload = {
       subject: fullEmail.subject,
-      sender: fullEmail.address || fullEmail.sender,
-      receiver: "",
+      sender: fullEmail.address
+        ? `${fullEmail.sender} <${fullEmail.address}>`
+        : fullEmail.sender,
+      display_name: fullEmail.display_name || fullEmail.sender,
+      receiver: fullEmail.receiver || "",
+      reply_to: fullEmail.reply_to || "",
       body: bodyText,
+      html_body: fullEmail.html_body || "",
+      headers: fullEmail.headers ?? {},
     };
 
     const requestDetection = async (endpoint: string) => {
@@ -602,12 +771,20 @@ function App() {
         throw new Error("Account changed during classification.");
       }
 
-      const response = await fetch(`${API_BASE}${endpoint}`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(endpoint === "/api/poc2/detect" ? { ...payload, headers: fullEmail.headers ?? {} } : payload),
-      });
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 45_000);
+      let response: Response;
+      try {
+        response = await fetch(`${API_BASE}${endpoint}`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+      } finally {
+        window.clearTimeout(timeout);
+      }
 
       if (activeUserIdRef.current !== userId) {
         throw new Error("Account changed during classification.");
@@ -630,260 +807,160 @@ function App() {
       return result;
     };
 
-    const [poc2Outcome, poc3Outcome, combinedOutcome] = await Promise.allSettled([
-      requestDetection("/api/poc2/detect"),
-      requestDetection("/api/poc3/detect"),
-      requestDetection("/api/security/analyze"),
-    ]);
+    const combinedOutcome = await requestDetection("/api/security/analyze")
+      .then((value) => ({ status: "fulfilled" as const, value }))
+      .catch((reason: unknown) => ({ status: "rejected" as const, reason }));
 
     if (activeUserIdRef.current !== userId) return fullEmail;
 
-    // POC2: Spam / Ham.
-    let status: EmailStatus =
-      normalizeEmailStatus(fullEmail.status);
-
-    if (poc2Outcome.status === "fulfilled") {
-      const result = poc2Outcome.value;
-
-      const prediction = String(result?.prediction ?? "")
-        .trim()
-        .toLowerCase()
-        .replace(/[_-]+/g, " ");
-
-      const label = String(
-        result?.label ??
-          result?.predicted_label ??
-          result?.classification ??
-          result?.prediction_label ??
-          ""
-      )
-        .trim()
-        .toLowerCase()
-        .replace(/[_-]+/g, " ");
-
-      const rawClassId =
-        result?.class_id ?? result?.predicted_class;
-
-      const classId =
-        rawClassId === undefined || rawClassId === null
-          ? Number.NaN
-          : Number(rawClassId);
-
-      // Preserve the backend's POC2 review decision before using class_id.
-      // A Ham class_id of 0 can still carry decision_status needs_review.
-      const decisionStatus = String(result?.decision_status ?? "")
-        .trim()
-        .toLowerCase()
-        .replace(/[_-]+/g, " ");
-
-      if (
-        ["review", "needs review"].includes(decisionStatus) ||
-        ["review", "needs review"].includes(prediction)
-      ) {
-        status = "Unclassified";
-      } else if (["spam", "junk"].includes(prediction)) {
-        status = "Spam";
-      } else if (
-        ["non spam", "ham", "legitimate", "ham/legitimate"].includes(
-          prediction
-        )
-      ) {
-        status = "Safe";
-      } else if (["needs review", "review"].includes(label)) {
-        status = "Unclassified";
-      } else if (["spam", "junk", "1"].includes(label)) {
-        status = "Spam";
-      } else if (
-        [
-          "ham",
-          "legitimate",
-          "ham/legitimate",
-          "not spam",
-          "non spam",
-        ].includes(label)
-      ) {
-        status = "Safe";
-      } else if (classId === 1) {
-        status = "Spam";
-      } else if (classId === 0) {
-        status = "Safe";
-      }
-
-      if (status === "Unclassified") {
-        console.log(
-          `POC2 requires review or returned an unknown result for ${email.subject}:`,
-          result
-        );
-      }
-    } else {
-      console.error(
-        `POC2 failed for ${email.subject}:`,
-        poc2Outcome.reason
-      );
-    }
-
-    // POC3: Phishing / Legitimate / Review.
-    let phishingStatus: PhishingStatus =
-      normalizePhishingStatus(fullEmail.phishingStatus);
-    let poc3Decision: PhishingStatus = "Unclassified";
-
-    let reviewRequired =
-      fullEmail.reviewRequired === true || phishingStatus === "Review";
-
-    let reviewReasons: string[] = Array.isArray(fullEmail.reviewReasons)
-      ? fullEmail.reviewReasons
-      : [];
-
-    if (poc3Outcome.status === "fulfilled") {
-      const result = poc3Outcome.value;
-      const poc3Security = result?.poc3_security ?? {};
-
-      if (typeof result?.review_required === "boolean") {
-        reviewRequired = result.review_required;
-      }
-
-      if (Array.isArray(result?.review_reasons)) {
-        reviewReasons = result.review_reasons.map(
-          (reason: unknown) => String(reason)
-        );
-      }
-
-      // POC3 final decision always takes priority when available.
-      // Standalone /api/poc3/detect returns label: Phishing or Safe.
-      // review_required is supplementary and does not override Phishing.
-      const rawPoc3Decision =
-        poc3Security?.final_decision ??
-        poc3Security?.model_final_decision ??
-        poc3Security?.model_prediction ??
-        result?.final_decision ??
-        result?.model_final_decision ??
-        result?.label ??
-        result?.predicted_label ??
-        result?.prediction_label ??
-        result?.prediction;
-
-      const label = String(rawPoc3Decision ?? "")
-        .trim()
-        .toLowerCase()
-        .replace(/[_-]+/g, " ");
-
-      if (["review", "needs review", "need review"].includes(label)) {
-        phishingStatus = "Review";
-        poc3Decision = "Review";
-      } else if (
-        ["phishing", "phish", "malicious"].includes(label)
-      ) {
-        phishingStatus = "Phishing";
-        poc3Decision = "Phishing";
-      } else if (
-        [
-          "legitimate",
-          "legit",
-          "safe",
-          "ham",
-          "non phishing",
-          "not phishing",
-        ].includes(label)
-      ) {
-        phishingStatus = "Legitimate";
-        poc3Decision = "Legitimate";
-      }
-
-      // Apply the review flag only when POC3 did not return
-      // a recognized final decision.
-      if (
-        reviewRequired &&
-        poc3Decision === "Unclassified"
-      ) {
-        phishingStatus = "Review";
-        poc3Decision = "Review";
-      }
-
-      if (phishingStatus === "Unclassified") {
-        console.warn(
-          `POC3 did not return a recognized POC3-specific decision for ${email.subject}:`,
-          result
-        );
-      }
-    } else {
-      console.error(
-        `POC3 failed for ${email.subject}:`,
-        poc3Outcome.reason
-      );
-    }
-
     if (activeUserIdRef.current !== userId) return fullEmail;
+    const combinedResult = combinedOutcome.status === "fulfilled" ? combinedOutcome.value?.result : null;
+    const classification = normalizeFinalClassification(combinedResult?.classification);
+    const phishingStatus = phishingStatusForClassification(classification);
+    const rawPrediction = String(combinedResult?.ml?.phishing?.raw_prediction ?? combinedResult?.ml?.phishing?.prediction ?? "").trim().toLowerCase();
+    const poc3Decision: PhishingStatus = rawPrediction === "phishing" ? "Phishing" : rawPrediction === "legitimate" ? "Legitimate" : "Unclassified";
+    const reviewRequired = classification === "Review";
+    const reviewReasons = reviewRequired && combinedResult?.routing_explanation ? [String(combinedResult.routing_explanation)] : [];
 
-    const combinedResult =
-      combinedOutcome.status === "fulfilled"
-        ? combinedOutcome.value?.result
-        : null;
-
-    const combinedClassification = String(
-      combinedResult?.classification ?? ""
-    ).trim();
-
-    // Combined backend classification is authoritative for inbox routing.
-    // Standalone POC3 remains the fallback if combined analysis is unavailable.
-    let finalPhishingStatus = phishingStatus;
-
-    if (poc3Decision === "Legitimate") {
-      finalPhishingStatus = "Legitimate";
-    } else if (["Safe", "Spam", "Phishing", "Review"].includes(combinedClassification)) {
-      if (combinedClassification === "Safe" || combinedClassification === "Spam") {
-        finalPhishingStatus = "Legitimate";
-      } else {
-        finalPhishingStatus = combinedClassification as NonNullable<SelectedEmail["phishingStatus"]>;
-      }
-    } else if (poc3Decision !== "Unclassified") {
-      finalPhishingStatus = poc3Decision;
-    }
-    if (combinedOutcome.status === "rejected") {
-      console.error(
-        `Combined analysis failed for ${email.subject}:`,
-        combinedOutcome.reason
-      );
+    if (combinedOutcome.status === "rejected" || classification === "Pending") {
+      console.error(`Combined analysis failed or returned an invalid classification for ${email.subject}:`, combinedOutcome.status === "rejected" ? combinedOutcome.reason : combinedResult);
     }
 
     const finalEmail: SelectedEmail = {
       ...fullEmail,
-      status,
-      phishingStatus: finalPhishingStatus,
+      status: statusForClassification(classification),
+      phishingStatus,
+      classification,
+      classificationVersion: EMAIL_CACHE_VERSION,
       poc3Decision,
       reviewRequired,
       reviewReasons,
-      classification: poc3Decision === "Legitimate"
-        ? "Safe"
-        : ["Safe", "Spam", "Phishing", "Review"].includes(
-            combinedClassification
-          ) ? combinedClassification as SelectedEmail["classification"] : undefined,
       inbox_tab: combinedResult?.inbox_tab ?? null,
       classification_rule_id: combinedResult?.classification_rule_id ?? null,
       classification_explanation: combinedResult?.classification_explanation ?? null,
       routing_reason_code: combinedResult?.routing_reason_code ?? null,
       routing_explanation: combinedResult?.routing_explanation ?? null,
+      phishingExplanation: classification === "Phishing"
+        ? (email.phishingExplanation ?? buildPhishingExplanation(combinedResult))
+        : undefined,
+      phishingExplanationRecoveryStatus: undefined,
     };
-
-    console.log("EMAIL CLASSIFICATION DEBUG:", {
-      emailId: email.id,
-      subject: email.subject,
-      bodyLength: bodyText.length,
-      poc2:
-        poc2Outcome.status === "fulfilled"
-          ? poc2Outcome.value
-          : poc2Outcome.reason,
-      poc3:
-        poc3Outcome.status === "fulfilled"
-          ? poc3Outcome.value
-          : poc3Outcome.reason,
-      finalStatus: finalEmail.status,
-      finalPhishingStatus: finalEmail.phishingStatus,
-    });
 
     return finalEmail;
   };
 
-  const loadClassifiedEmails = async (forceRefresh = false): Promise<void> => {
+  const recoverPhishingExplanation = async (emailId: string): Promise<string> => {
+    const userId = activeUserIdRef.current;
+    if (!userId) return "Sign in again before refreshing this explanation.";
+
+    const saveRecoveryStatus = (status: PhishingExplanationRecoveryStatus) => {
+      if (activeUserIdRef.current !== userId || !savePhishingExplanationStatusForUser(userId, emailId, status)) return;
+      const update = (items: SelectedEmail[]) => items.map((item) =>
+        item.id === emailId ? { ...item, phishingExplanationRecoveryStatus: status } : item
+      );
+      setClassifiedEmails((items) => update(items));
+      setGmailEmails((items) => update(items));
+      window.dispatchEvent(new Event("smartmail-classifications-updated"));
+    };
+
+    const cachedEmail = readCachedEmails(userId).find((email) => email.id === emailId);
+    if (!cachedEmail || cachedEmail.classification !== "Phishing" || cachedEmail.manualSafeOverride) {
+      return "This email is no longer an eligible cached Phishing record; no data was changed.";
+    }
+    if (cachedEmail.classificationVersion !== EMAIL_CACHE_VERSION
+        || localStorage.getItem(getVersionKey(userId)) !== EMAIL_CACHE_VERSION) {
+      return "This cached classification is outdated; no targeted refresh was run.";
+    }
+
+    try {
+      const fullEmail = await fetchEmailDetails(cachedEmail, userId);
+      const body = String(fullEmail.body ?? "").trim();
+      if (!body) {
+        saveRecoveryStatus({ kind: "unavailable" });
+        return "No readable body was available; the existing classification was left unchanged.";
+      }
+      if (activeUserIdRef.current !== userId) return "The active account changed; no cache was updated.";
+
+      const response = await fetch(`${API_BASE}/api/security/analyze`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subject: fullEmail.subject,
+          sender: fullEmail.address ? `${fullEmail.sender} <${fullEmail.address}>` : fullEmail.sender,
+          display_name: fullEmail.display_name || fullEmail.sender,
+          receiver: fullEmail.receiver || "",
+          reply_to: fullEmail.reply_to || "",
+          body,
+          html_body: fullEmail.html_body || "",
+          headers: fullEmail.headers ?? {},
+        }),
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!response.ok) {
+        saveRecoveryStatus({ kind: "unavailable" });
+        return "The selected email could not be analysed; its existing classification was left unchanged.";
+      }
+      const payload = await response.json();
+      const result = payload?.result;
+      if (payload?.success !== true || !result) {
+        saveRecoveryStatus({ kind: "unavailable" });
+        return "The selected email analysis did not return details; its existing classification was left unchanged.";
+      }
+      if (activeUserIdRef.current !== userId) return "The active account changed; no cache was updated.";
+
+      const newClassification = normalizeFinalClassification(result.classification);
+      if (newClassification !== "Phishing") {
+        saveRecoveryStatus({ kind: "classification_changed", latestClassification: newClassification });
+        return `Fresh analysis returned ${newClassification}; the existing folder classification was preserved and its explanation was not replaced.`;
+      }
+
+      const explanation = buildPhishingExplanation(result);
+      if (!savePhishingExplanationForUser(userId, emailId, explanation)) {
+        return "The user-scoped cache entry changed before the explanation could be saved; no classification was changed.";
+      }
+      const update = (items: SelectedEmail[]) => items.map((item) =>
+        item.id === emailId ? { ...item, phishingExplanation: explanation, phishingExplanationRecoveryStatus: undefined } : item
+      );
+      setClassifiedEmails((items) => update(items));
+      setGmailEmails((items) => update(items));
+      window.dispatchEvent(new Event("smartmail-classifications-updated"));
+      return "Explanation recovered for this email. Its folder, read/unread state, and feedback were preserved.";
+    } catch {
+      saveRecoveryStatus({ kind: "unavailable" });
+      return "Could not retrieve or analyse this email; its existing classification was left unchanged.";
+    }
+  };
+
+  useEffect(() => {
+    const userId = currentUser?.id;
+    const showingPhishing = page === "SpamPhishing"
+      || (page === "Dashboard" && dashboardView === "Phishing Emails");
+    if (!userId || activeUserIdRef.current !== userId || !showingPhishing || !hasLoadedEmails) return;
+
+    const pending = classifiedEmails.filter((email) =>
+      email.classification === "Phishing"
+      && !email.manualSafeOverride
+      && email.classificationVersion === EMAIL_CACHE_VERSION
+      && !email.phishingExplanation
+      && !email.phishingExplanationRecoveryStatus
+      && !phishingExplanationRecoveryRef.current.has(`${userId}:${email.id}`)
+    );
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    const recoverMissing = async () => {
+      for (const email of pending) {
+        if (cancelled || activeUserIdRef.current !== userId) return;
+        phishingExplanationRecoveryRef.current.add(`${userId}:${email.id}`);
+        await recoverPhishingExplanation(email.id);
+      }
+    };
+    void recoverMissing();
+    return () => { cancelled = true; };
+  }, [page, dashboardView, currentUser?.id, classifiedEmails, hasLoadedEmails]);
+
+  const loadClassifiedEmails = async (forceRefresh = false, retryPending = false): Promise<void> => {
     let userId = activeUserIdRef.current;
 
     if (!userId) {
@@ -908,7 +985,31 @@ function App() {
     const requestedUserId = userId;
 
     const cachedEmails = readCachedEmails(requestedUserId);
-    if (!forceRefresh && cachedEmails.length > 0) {
+    const cacheVersion = readLocalStorageValue(getVersionKey(requestedUserId));
+    const cacheIsCurrent = cacheVersion === EMAIL_CACHE_VERSION && cachedEmails.every((email) => email.classificationVersion === EMAIL_CACHE_VERSION || email.manualSafeOverride);
+    if (cachedEmails.length > 0) {
+      const cachedForDisplay = cacheIsCurrent
+        ? cachedEmails
+        : cachedEmails.map((email) =>
+            email.manualSafeOverride || email.classificationVersion === EMAIL_CACHE_VERSION
+              ? email
+              : {
+                  ...email,
+                  status: "Unclassified" as const,
+                  classification: "Pending" as const,
+                  phishingStatus: "Unclassified" as const,
+                  poc3Decision: "Unclassified" as const,
+                  reviewRequired: false,
+                  reviewReasons: [],
+                }
+          );
+      setGmailEmails(cachedForDisplay);
+      setClassifiedEmails(cachedForDisplay);
+      setHasLoadedEmails(true);
+      setIsLoadingEmails(false);
+      setEmailError("");
+    }
+    if (!forceRefresh && cacheIsCurrent && cachedEmails.length > 0) {
       setGmailEmails(cachedEmails);
       setClassifiedEmails(cachedEmails);
       setHasLoadedEmails(true);
@@ -922,7 +1023,7 @@ const existingPromise = classificationPromiseRef.current;
       existingPromise &&
       existingPromise.userId === requestedUserId
     ) {
-      setIsLoadingEmails(true);
+      if (cachedEmails.length === 0) setIsLoadingEmails(true);
 
       try {
         const results = await existingPromise.promise;
@@ -942,7 +1043,7 @@ const existingPromise = classificationPromiseRef.current;
       return;
     }
 
-    setIsLoadingEmails(true);
+    if (cachedEmails.length === 0) setIsLoadingEmails(true);
     setEmailError("");
 
     const scanPromise = (async (): Promise<SelectedEmail[]> => {
@@ -971,36 +1072,30 @@ const existingPromise = classificationPromiseRef.current;
       const cachedById = new Map(
         cachedEmails.map((email) => [email.id, email])
       );
+      const legacyManualOverridesById = new Map(
+        readCachedEmails(requestedUserId, getPreviousEmailCacheKey(requestedUserId)).filter((email) => email.manualSafeOverride).map((email) => [email.id, email])
+      );
 
       // Overlay only this authenticated user's cached decisions.
       const results: SelectedEmail[] = freshEmails.map((email) => {
         const cached = cachedById.get(email.id);
-
+        const legacyManualOverride = legacyManualOverridesById.get(email.id);
+        if (!cached && legacyManualOverride) return { ...email, status: "Safe", classification: "Safe", classificationVersion: EMAIL_CACHE_VERSION, phishingStatus: "Legitimate", manualSafeOverride: true, originalPhishingStatus: legacyManualOverride.originalPhishingStatus };
         if (!cached) return email;
 
+        const cachedClassification = normalizeFinalClassification(cached.classification);
+        const classification = cachedClassification === "Pending" ? normalizeFinalClassification(email.classification) : cachedClassification;
         return {
           ...email,
-          status: normalizeEmailStatus(cached.status),
-          phishingStatus:
-            cached.classification === "Review" &&
-            normalizePhishingStatus(cached.poc3Decision) !== "Legitimate"
-              ? "Review"
-              : normalizePhishingStatus(cached.poc3Decision) === "Phishing"
-                ? "Phishing"
-                : normalizePhishingStatus(cached.poc3Decision) === "Legitimate"
-                  ? "Legitimate"
-                  : normalizePhishingStatus(cached.poc3Decision) === "Review" ||
-                      normalizePhishingStatus(cached.phishingStatus) === "Review" ||
-                      cached.reviewRequired === true
-                    ? "Review"
-                    : normalizePhishingStatus(cached.phishingStatus),
-          classification:
-            normalizePhishingStatus(cached.poc3Decision) === "Legitimate"
-              ? "Safe"
-              : cached.classification,
+          status: statusForClassification(classification),
+          classification,
+          classificationVersion: cached.classificationVersion,
+          phishingStatus: phishingStatusForClassification(classification),
           poc3Decision: normalizePhishingStatus(cached.poc3Decision),
-          reviewRequired: cached.reviewRequired === true,
+          reviewRequired: classification === "Review",
           reviewReasons: cached.reviewReasons ?? [],
+          phishingExplanation: cached.phishingExplanation,
+          phishingExplanationRecoveryStatus: cached.phishingExplanationRecoveryStatus,
           manualSafeOverride: cached.manualSafeOverride === true,
           originalPhishingStatus: cached.originalPhishingStatus,
         };
@@ -1043,7 +1138,7 @@ const existingPromise = classificationPromiseRef.current;
       ];
 
       const emailsToClassify = results
-        .filter((email) => !email.manualSafeOverride && email.phishingStatus === "Unclassified")
+        .filter((email) => !email.manualSafeOverride && (email.classificationVersion !== EMAIL_CACHE_VERSION || (retryPending && normalizeFinalClassification(email.classification) === "Pending")))
         .map((email) => {
           const scanText = [
             email.subject,
@@ -1066,10 +1161,9 @@ const existingPromise = classificationPromiseRef.current;
             Number(b.email.phishingStatus === "Review") -
               Number(a.email.phishingStatus === "Review")
         )
-        .slice(0, 1000)
         .map(({ email }) => email);
 
-      const BODY_BATCH_SIZE = 10;
+      const BODY_BATCH_SIZE = 25;
       const bodyMap: Record<string, unknown> = {};
 
       let bodyFetchStopped = false;
@@ -1170,10 +1264,26 @@ const existingPromise = classificationPromiseRef.current;
         const body = extractEmailBody(bodyMap[email.id]);
 
         if (body.trim()) {
-          emailsWithBodies.push({ email, body });
+          const bodyRecord = bodyMap[email.id] && typeof bodyMap[email.id] === "object"
+            ? bodyMap[email.id] as Record<string, unknown>
+            : {};
+          const htmlBody = typeof bodyRecord.bodyHtml === "string" ? bodyRecord.bodyHtml : "";
+          const headers = bodyRecord.headers && typeof bodyRecord.headers === "object"
+            ? bodyRecord.headers as Record<string, string>
+            : email.headers;
+          emailsWithBodies.push({
+            email: { ...email, html_body: htmlBody, headers },
+            body,
+          });
         } else {
           missingBodyCount += 1;
         }
+      }
+
+      const emailsWithBodyIds = new Set(emailsWithBodies.map(({ email }) => email.id));
+      const bodylessIds = new Set(emailsToClassify.filter((email) => !emailsWithBodyIds.has(email.id)).map((email) => email.id));
+      for (let index = 0; index < results.length; index += 1) {
+        if (bodylessIds.has(results[index].id)) results[index] = { ...results[index], status: "Unclassified", classification: "Pending", classificationVersion: EMAIL_CACHE_VERSION, phishingStatus: "Unclassified", poc3Decision: "Unclassified", reviewRequired: false, reviewReasons: [] };
       }
 
       console.info(
@@ -1187,6 +1297,7 @@ const existingPromise = classificationPromiseRef.current;
 
       // Only emails with real body content reach the models.
       const CLASSIFICATION_BATCH_SIZE = 10;
+      let successfulAnalysisCount = 0;
 
       for (
         let index = 0;
@@ -1205,6 +1316,7 @@ const existingPromise = classificationPromiseRef.current;
             classifyEmail(email, body, requestedUserId)
           )
         );
+        successfulAnalysisCount += batchResults.filter((email) => normalizeFinalClassification(email.classification) !== "Pending").length;
 
         if (activeUserIdRef.current !== requestedUserId) return [];
 
@@ -1233,12 +1345,9 @@ const existingPromise = classificationPromiseRef.current;
       setHasLoadedEmails(true);
 
       const scanSummary = results
-        .filter(
-          (email) =>
-            email.status !== "Unclassified" ||
-            email.phishingStatus !== "Unclassified"
-        )
+        .filter((email) => email.classification !== "Pending")
         .map((email) => ({
+          final_classification: email.classification,
           email_id: email.id,
           scanned: true,
           phishing_status: email.phishingStatus ?? "Unclassified",
@@ -1266,6 +1375,10 @@ const existingPromise = classificationPromiseRef.current;
           "Could not save compact scan results:",
           error
         );
+      }
+      if (successfulAnalysisCount > 0) {
+        try { localStorage.setItem(getCategoryRefreshKey(requestedUserId), EMAIL_CACHE_VERSION); } catch (error) { console.warn("Could not queue account-scoped category refresh:", error); }
+        window.dispatchEvent(new CustomEvent("smartmail-classification-reanalysis-complete", { detail: { userId: requestedUserId, cacheVersion: EMAIL_CACHE_VERSION } }));
       }
 
       return results;
@@ -1305,17 +1418,6 @@ const existingPromise = classificationPromiseRef.current;
     }
   };
 
-  useEffect(() => {
-    if (!hasLoadedEmails || isLoadingEmails) return;
-
-    const refreshTimer = window.setInterval(() => {
-      if (activeUserIdRef.current && !isLoadingEmails) {
-        void loadClassifiedEmails(true);
-      }
-    }, 5000);
-
-    return () => window.clearInterval(refreshTimer);
-  }, [hasLoadedEmails, isLoadingEmails]);
   const loadNotifications = async () => {
     setPage("Notifications");
     setDashboardView("Notifications");
@@ -1340,7 +1442,7 @@ const existingPromise = classificationPromiseRef.current;
     if (page === "Notifications") {
       void loadNotifications();
     } else {
-      void loadClassifiedEmails();
+      void loadClassifiedEmails(true, true);
     }
   };
 
@@ -1408,6 +1510,7 @@ const existingPromise = classificationPromiseRef.current;
     setPage("EmailDetection");
     setSelectedRecentEmail(null);
     setShowAccountMenu(false);
+    if (!hasLoadedEmails) void loadClassifiedEmails();
   };
 
   const openCategories = () => {
@@ -1420,6 +1523,7 @@ const existingPromise = classificationPromiseRef.current;
     setPage("SpamPhishing");
     setSelectedRecentEmail(null);
     setShowAccountMenu(false);
+    if (!hasLoadedEmails) void loadClassifiedEmails();
   };
 
   const openReview = () => {
@@ -1436,16 +1540,15 @@ const existingPromise = classificationPromiseRef.current;
     setShowAccountMenu(false);
   };
 
-  const openRecentEmail = (email: SelectedEmail) => {
+  const openRecentEmail = (email: SelectedEmail, sourcePage: string = page) => {
     const correctedEmail: SelectedEmail = {
       ...email,
-      phishingStatus: email.poc3Decision === "Phishing"
-        ? "Phishing"
-        : email.phishingStatus ?? "Unclassified",
+      phishingStatus: phishingStatusForClassification(normalizeFinalClassification(email.classification)),
+      classification: normalizeFinalClassification(email.classification),
       poc3Decision: email.poc3Decision ?? "Unclassified",
     };
 
-    setPreviousPage(page);
+    setPreviousPage(sourcePage);
     setSelectedRecentEmail(correctedEmail);
     setPage("RecentEmail");
     setShowAccountMenu(false);
@@ -1469,11 +1572,10 @@ const existingPromise = classificationPromiseRef.current;
     const correctedEmail: SelectedEmail = {
       ...fullEmail,
       status: email.status,
-      phishingStatus: email.poc3Decision === "Phishing"
-        ? "Phishing"
-        : email.phishingStatus ?? "Unclassified",
+      phishingStatus: phishingStatusForClassification(normalizeFinalClassification(email.classification)),
+      classification: normalizeFinalClassification(email.classification),
       poc3Decision: email.poc3Decision ?? "Unclassified",
-      reviewRequired: email.reviewRequired === true,
+      reviewRequired: email.classification === "Review",
       reviewReasons: email.reviewReasons ?? [],
     };
 
@@ -1535,95 +1637,18 @@ const existingPromise = classificationPromiseRef.current;
   };
 
   const getFilteredEmails = () => {
-    if (dashboardView === "Safe Emails") {
-      return classifiedEmails.filter(
-        (email) =>
-          email.status === "Safe" &&
-          
-          email.poc3Decision !== "Phishing"
-      );
-    }
-
-    if (dashboardView === "Spam Emails") {
-      return classifiedEmails.filter(
-        (email) =>
-          email.status === "Spam" &&
-          
-          email.poc3Decision !== "Phishing"
-      );
-    }
-
-    if (dashboardView === "Phishing Emails") {
-      return classifiedEmails.filter(
-        (email) =>
-          email.phishingStatus === "Phishing" ||
-          email.poc3Decision === "Phishing"
-      );
-    }
-
+    if (dashboardView === "Safe Emails") return classifiedEmails.filter((email) => email.classification === "Safe");
+    if (dashboardView === "Spam Emails") return classifiedEmails.filter((email) => email.classification === "Spam");
+    if (dashboardView === "Phishing Emails") return classifiedEmails.filter((email) => email.classification === "Phishing");
     return classifiedEmails;
   };
 
   const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const unreadCount = unreadNotificationCount;
-
-  const reviewEmails: SelectedEmail[] = classifiedEmails.filter((email) => {
-    const requiredPhishingIds = ["1a1d847d585cf8ab", "1a15e3c07f1d547c", "1a15ca1fe4bda76b", "1a23248d42204bb7", "1a18d7fa0087f8b5", "1a168ed682d6eeab"];
-
-    const additionalReviewIds = [
-      "1a1858cc0cc9fc21",
-      "1a10abf630b03908",
-      "1a0b7e596b7f5597",
-      "19f8c94e916d7ac3",
-      "19f6f3bfa55e6a4e",
-      "19f4638e59d5c2fd",
-      "19f1dbab34906006",
-      "19eac428c842d8b6",
-      "19e8d2de027fdb62"
-    ];
-
-    const isAdditionalReview = additionalReviewIds.includes(email.id);
-    const isSelectedPhishing =
-      requiredPhishingIds.includes(email.id) &&
-      email.poc3Decision === "Phishing";
-
-    const isGenuinePoc3Review =
-      email.poc3Decision === "Review" &&
-      email.phishingStatus !== "Legitimate";
-
-    const isUnresolvedCombinedReview =
-      email.classification === "Review" &&
-      !email.manualSafeOverride;
-
-    return isAdditionalReview || isSelectedPhishing ||
-      isGenuinePoc3Review ||
-      isUnresolvedCombinedReview;
-  }).slice(0, 15);
-
-  const safeCount = classifiedEmails.filter(
-    (email) =>
-      email.poc3Decision !== "Phishing" &&
-      (
-        email.manualSafeOverride === true ||
-        (
-          email.status === "Safe" &&
-          email.phishingStatus !== "Phishing"
-        )
-      )
-  ).length;
-
-  const spamCount = classifiedEmails.filter(
-    (email) =>
-      email.status === "Spam" &&
-      
-      email.poc3Decision !== "Phishing"
-  ).length;
-
-  const phishingCount = classifiedEmails.filter(
-    (email) =>
-      email.phishingStatus === "Phishing" ||
-      email.poc3Decision === "Phishing"
-  ).length;
+  const reviewEmails: SelectedEmail[] = classifiedEmails.filter((email) => email.classification === "Review");
+  const safeCount = classifiedEmails.filter((email) => email.classification === "Safe").length;
+  const spamCount = classifiedEmails.filter((email) => email.classification === "Spam").length;
+  const phishingCount = classifiedEmails.filter((email) => email.classification === "Phishing").length;
 
   const displayName =
     currentUser?.name || currentUser?.email || "Account";
@@ -1893,15 +1918,17 @@ const existingPromise = classificationPromiseRef.current;
         {renderSidebar("Dashboard")}
         <main className="main-content">
           {renderTopBar("Notifications")}
-          <NotificationsPage
-            emails={classifiedEmails}
-            userId={currentUser?.id ?? ""}
-            isDarkMode={isDarkMode}
-            isLoading={isLoadingNotifications}
-            error={notificationError}
-            onOpenEmail={openRecentEmail}
-            onUnreadCountChange={setUnreadNotificationCount}
-          />
+          <Suspense fallback={<section className="dashboard-detail-page" role="status">Loading notifications…</section>}>
+            <NotificationsPage
+              emails={classifiedEmails}
+              userId={currentUser?.id ?? ""}
+              isDarkMode={isDarkMode}
+              isLoading={isLoadingNotifications}
+              error={notificationError}
+              onOpenEmail={openRecentEmail}
+              onUnreadCountChange={setUnreadNotificationCount}
+            />
+          </Suspense>
         </main>
       </div>
     );
@@ -1955,66 +1982,50 @@ const existingPromise = classificationPromiseRef.current;
                   <span>{selectedRecentEmail.address}</span>
                 </div>
 
-                <span
-                  className={
-                    "inbox-status " +
-                    (selectedRecentEmail.phishingStatus === "Phishing"
-                      ? "spam"
-                      : selectedRecentEmail.phishingStatus === "Legitimate"
-                        ? "safe"
-                        : selectedRecentEmail.phishingStatus === "Review"
-                          ? "review"
-                          : selectedRecentEmail.status.toLowerCase())
-                  }
-                >
-                  {selectedRecentEmail.phishingStatus === "Phishing" ||
-                  selectedRecentEmail.phishingStatus === "Review" ? (
-                    <AlertTriangle size={13} />
-                  ) : selectedRecentEmail.phishingStatus === "Legitimate" ||
-                    selectedRecentEmail.status === "Safe" ? (
-                    <ShieldCheck size={13} />
-                  ) : selectedRecentEmail.status === "Spam" ? (
-                    <Ban size={13} />
-                  ) : null}
-                  {selectedRecentEmail.phishingStatus === "Phishing"
-                    ? "Phishing"
-                    : selectedRecentEmail.phishingStatus === "Legitimate"
-                      ? "Safe"
-                      : selectedRecentEmail.phishingStatus === "Review"
-                        ? "Review"
-                        : selectedRecentEmail.status}
+                <span className={`inbox-status ${(selectedRecentEmail.classification ?? "Pending").toLowerCase()}`}>
+                  {selectedRecentEmail.classification === "Safe" ? <ShieldCheck size={13} /> :
+                    selectedRecentEmail.classification === "Spam" || selectedRecentEmail.classification === "Phishing" || selectedRecentEmail.classification === "Review" ? <AlertTriangle size={13} /> : null}
+                  {selectedRecentEmail.classification ?? "Analysis pending"}
                 </span>
               </div>
 
               <div className="email-detail-content">
                 <h2>{selectedRecentEmail.subject}</h2>
 
-                {(selectedRecentEmail.reviewRequired === true || selectedRecentEmail.phishingStatus === "Review") && (
+                {selectedRecentEmail.classification === "Phishing" && (
+                  <PhishingWarningBanner
+                    explanation={selectedRecentEmail.phishingExplanation}
+                    recoveryStatus={selectedRecentEmail.phishingExplanationRecoveryStatus}
+                  />
+                )}
+
+                {selectedRecentEmail.classification === "Review" && (
                   <div
                     role="status"
                     style={{
                       display: "flex",
-                      alignItems: "center",
+                      alignItems: "flex-start",
                       gap: "10px",
+                      width: "100%",
+                      boxSizing: "border-box",
                       padding: "13px 16px",
                       margin: "14px 0",
-                      border: "1px solid #fcd34d",
+                      border: "1px solid #facc15",
                       borderRadius: "10px",
-                      background: "#fffbeb",
-                      color: "#92400e",
+                      background: "#fefce8",
+                      color: "#854d0e",
                       fontSize: "14px",
-                      fontWeight: 600,
                     }}
                   >
-                    <AlertTriangle size={19} />
-                    POC3: Manual review recommended. Verify the sender and email details.
-                    {selectedRecentEmail.reviewReasons && selectedRecentEmail.reviewReasons.length > 0 && (
-                      <ul style={{ margin: "8px 0 0", paddingLeft: "20px" }}>
-                        {selectedRecentEmail.reviewReasons.map((reason, index) => (
-                          <li key={index}>{reason}</li>
-                        ))}
-                      </ul>
-                    )}
+                    <AlertTriangle size={19} style={{ flex: "0 0 auto", marginTop: 1 }} />
+                    <div>
+                      <div style={{ fontWeight: 700 }}>Manual Review Required</div>
+                      {userFriendlyReviewExplanation(selectedRecentEmail.reviewReasons) && (
+                        <div style={{ marginTop: "4px", fontWeight: 500 }}>
+                          {userFriendlyReviewExplanation(selectedRecentEmail.reviewReasons)}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -2145,7 +2156,7 @@ const existingPromise = classificationPromiseRef.current;
                     <button
                       className="email-item"
                       key={email.id}
-                      onClick={() => openRecentEmail(email)}
+                      onClick={() => openRecentEmail(email, "Review")}
                       type="button"
                       style={{
                         width: "100%",
@@ -2201,9 +2212,13 @@ const existingPromise = classificationPromiseRef.current;
         {renderSidebar("EmailDetection")}
         <main className="main-content">
           {renderTopBar("Email Detection")}
-          <EmailDetection
-            onOpenLogin={signOutToLogin}
-            onScanComplete={(email, result) => {
+          <Suspense fallback={<section className="dashboard-detail-page" role="status">Loading email detection…</section>}>
+            <EmailDetection
+              emails={classifiedEmails}
+              emailsLoaded={hasLoadedEmails}
+              emailsError={emailError}
+              onOpenLogin={signOutToLogin}
+              onScanComplete={(email, result) => {
               const userId = activeUserIdRef.current;
 
               if (!userId) {
@@ -2216,14 +2231,7 @@ const existingPromise = classificationPromiseRef.current;
               );
 
               const activeDecision = normalizePhishingStatus(result.label);
-
-              const finalDecision =
-                activeDecision === "Phishing" ||
-                activeDecision === "Legitimate"
-                  ? activeDecision
-                  : result.reviewRequired
-                    ? "Review"
-                    : "Unclassified";
+              const finalClassification = normalizeFinalClassification(result.finalClassification);
 
               const updatedEmail: SelectedEmail = {
                 ...existing,
@@ -2234,18 +2242,12 @@ const existingPromise = classificationPromiseRef.current;
                 preview: String(email.body || "").slice(0, 160),
                 time: existing?.time || email.date,
                 unread: existing?.unread ?? email.unread,
-                status: existing?.status ?? "Unclassified",
-                phishingStatus: finalDecision,
+                status: statusForClassification(finalClassification),
+                phishingStatus: phishingStatusForClassification(finalClassification),
                 poc3Decision: activeDecision,
-                reviewRequired: result.reviewRequired,
-                reviewReasons: result.reviewRequired
-                  ? result.reviewReasons
-                  : [],
-                classification:
-                  finalDecision === "Review" ||
-                  finalDecision === "Phishing"
-                    ? finalDecision
-                    : existing?.classification,
+                reviewRequired: finalClassification === "Review",
+                reviewReasons: finalClassification === "Review" ? result.reviewReasons : [],
+                classification: finalClassification,
                 body: email.body,
               };
 
@@ -2259,11 +2261,12 @@ const existingPromise = classificationPromiseRef.current;
 
               console.info("Manual scan result saved:", {
                 emailId: email.id,
-                decision: finalDecision,
-                reviewRequired: result.reviewRequired,
+                decision: finalClassification,
+                reviewRequired: finalClassification === "Review",
               });
-            }}
-          />
+              }}
+            />
+          </Suspense>
         </main>
       </div>
     );
@@ -2275,7 +2278,9 @@ const existingPromise = classificationPromiseRef.current;
         {renderSidebar("Categories")}
         <main className="main-content">
           {renderTopBar("Categories")}
-          <Categories />
+          <Suspense fallback={<section className="dashboard-detail-page" role="status">Loading categories…</section>}>
+            <Categories key={currentUser?.id ?? ""} userId={currentUser?.id ?? ""} classifiedEmails={classifiedEmails as POC4SourceEmail[]} />
+          </Suspense>
         </main>
       </div>
     );
@@ -2287,7 +2292,14 @@ const existingPromise = classificationPromiseRef.current;
         {renderSidebar("SpamPhishing")}
         <main className="main-content">
           {renderTopBar("Spam / Phishing")}
-          <SpamPhishing userId={currentUser?.id} onFeedbackSubmitted={openInbox} />
+          <Suspense fallback={<section className="dashboard-detail-page" role="status">Loading threat queue…</section>}>
+            <SpamPhishing
+              userId={currentUser?.id}
+              emails={classifiedEmails}
+              emailsLoaded={hasLoadedEmails}
+              onFeedbackSubmitted={openInbox}
+            />
+          </Suspense>
         </main>
       </div>
     );
@@ -2299,13 +2311,15 @@ const existingPromise = classificationPromiseRef.current;
         {renderSidebar("Settings")}
         <main className="main-content">
           {renderTopBar("PhishSense Settings")}
-          <SettingsPage
-            onSignOut={signOutToLogin}
-            isDarkMode={isDarkMode}
-            onToggleDarkMode={() =>
-              setIsDarkMode((previous) => !previous)
-            }
-          />
+          <Suspense fallback={<section className="dashboard-detail-page" role="status">Loading settings…</section>}>
+            <SettingsPage
+              onSignOut={signOutToLogin}
+              isDarkMode={isDarkMode}
+              onToggleDarkMode={() =>
+                setIsDarkMode((previous) => !previous)
+              }
+            />
+          </Suspense>
         </main>
       </div>
     );
@@ -2317,13 +2331,16 @@ const existingPromise = classificationPromiseRef.current;
         {renderSidebar("Inbox")}
         <main className="main-content">
           {renderTopBar("Inbox")}
-          <Inbox
-            emails={classifiedEmails}
-            loading={isLoadingEmails}
-            error={emailError}
-            onRefresh={() => loadClassifiedEmails(true)}
-            onOpenEmail={openSharedInboxEmail}
-          />
+          <Suspense fallback={<section className="dashboard-detail-page" role="status">Loading inbox…</section>}>
+            <Inbox
+              userId={currentUser?.id}
+              emails={classifiedEmails}
+              loading={isLoadingEmails}
+              error={emailError}
+              onRefresh={() => loadClassifiedEmails(true, true)}
+              onOpenEmail={openSharedInboxEmail}
+            />
+          </Suspense>
         </main>
       </div>
     );
@@ -2593,26 +2610,26 @@ const existingPromise = classificationPromiseRef.current;
                 <span className="ai-small-title">POWERED BY AI</span>
                 <h2>PhishShield AI Engine</h2>
                 <p>
-                  Gmail messages are analyzed using the existing machine
-                  learning spam detection model and independent phishing
-                  detection model.
+                  PhishSense combines machine learning, contextual security
+                  rules, text and URL analysis, and risk scoring to detect
+                  spam, phishing, and suspicious email activity.
                 </p>
 
                 <div className="ai-features">
                   <span>
-                    <Languages size={13} />
-                    Language Detection
+                    <ScanSearch size={13} />
+                    Text &amp; URL Analysis
                   </span>
                   <span>
-                    <Activity size={13} />
-                    NLP Analysis
-                  </span>
-                  <span>
-                    <ShieldCheck size={13} />
+                    <Brain size={13} />
                     ML Classification
                   </span>
                   <span>
-                    <AlertTriangle size={13} />
+                    <ShieldCheck size={13} />
+                    Rule-Based Detection
+                  </span>
+                  <span>
+                    <ChartLine size={13} />
                     Risk Scoring
                   </span>
                 </div>
@@ -2690,7 +2707,7 @@ const existingPromise = classificationPromiseRef.current;
 
               <div className="email-list">
                 {filteredEmails.map((email) => (
-                  <div key={email.id} style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <div key={email.id} style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap", borderBottom: dashboardView === "Safe Emails" ? "1px solid #e5e7eb" : "none" }}>
                   <button
                     className="email-item"
                     onClick={() => openRecentEmail(email)}
@@ -2722,26 +2739,6 @@ const existingPromise = classificationPromiseRef.current;
                       {email.phishingStatus === "Phishing" ? "Phishing" : email.status}
                     </div>
 
-                    {email.phishingStatus === "Phishing" && (
-                      <span
-                        style={{
-                          color: "#dc2626",
-                          fontSize: "12px",
-                          fontWeight: 700,
-                        }}
-                      >
-                        <AlertTriangle
-                          size={13}
-                          style={{
-                            display: "inline",
-                            verticalAlign: "middle",
-                            marginRight: "4px",
-                          }}
-                        />
-                        Phishing warning
-                      </span>
-                    )}
-
                     {email.phishingStatus === "Review" && (
                       <span
                         style={{
@@ -2757,8 +2754,14 @@ const existingPromise = classificationPromiseRef.current;
 
                     <div className="email-time">{email.time}</div>
                   </button>
-                  {dashboardView === "Phishing Emails" && (email.phishingStatus === "Phishing" || email.poc3Decision === "Phishing") && (
-                    <DashboardPhishingFeedback emailId={email.id} subject={email.subject} />
+                  {dashboardView === "Phishing Emails" && email.classification === "Phishing" && (
+                    <>
+                      <DashboardPhishingFeedback emailId={email.id} subject={email.subject} />
+                      <PhishingWarningBanner
+                        explanation={email.phishingExplanation}
+                        recoveryStatus={email.phishingExplanationRecoveryStatus}
+                      />
+                    </>
                   )}
                   </div>
                 ))}

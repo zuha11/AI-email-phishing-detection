@@ -1,0 +1,26 @@
+{
+  "format": "PhishSense final integration artifact integrity record",
+  "purpose": "Records current worktree hashes separately from approved package hashes; equality must be checked by direct comparison.",
+  "files": [
+    {
+      "path": "src/pages/poc4_categorization.py",
+      "current_integration_sha256": "23b37a028951e358c3f46e6afe934bc77b7a5eed3b9fe8f9509011666bf13c41",
+      "approved_package_sha256": "78230ed7420e7a64ebbf86cc6693fa12a75f157d0812b17c9b73a2626810f376"
+    },
+    {
+      "path": "src/pages/poc4_12_category_candidate_20261225/candidate_impl.py",
+      "current_integration_sha256": "8dec5e345c01c596692f6e82eeea60440756dc5eb4b57c01c485c6d8fa6da669",
+      "approved_package_sha256": "8dec5e345c01c596692f6e82eeea60440756dc5eb4b57c01c485c6d8fa6da669"
+    },
+    {
+      "path": "poc4_model_c_experiment/poc4_experimental_model_c_group_multilabel.joblib",
+      "current_integration_sha256": "3a283b0505b1e480116ffb0b83ebcb86e79afa7751bf6912fb9b8f3ceb085e90",
+      "approved_package_sha256": "3a283b0505b1e480116ffb0b83ebcb86e79afa7751bf6912fb9b8f3ceb085e90"
+    },
+    {
+      "path": "src/pages/poc7_flooding_candidate4_20261223/candidate_impl.py",
+      "current_integration_sha256": "e705abdd3351cbb7407d6da5185c00451fe178795632b1cc2e7bbc46f64b4ebe",
+      "approved_package_sha256": "e705abdd3351cbb7407d6da5185c00451fe178795632b1cc2e7bbc46f64b4ebe"
+    }
+  ]
+}

@@ -2,20 +2,17 @@
 import os
 import re
 import json
+import hashlib
 import uuid
 import sqlite3
 import threading
 import logging
-import smtplib
 
 from datetime import datetime, timezone
-from email.message import EmailMessage
 from email.utils import parseaddr
 
 from dotenv import load_dotenv
 import joblib
-import numpy as np
-from scipy.sparse import hstack
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
@@ -28,8 +25,7 @@ from email_flooding_poc import analyze_email_flooding
 from src.pages.poc7_flooding_candidate4_20261223.candidate_impl import (
     analyze_email_flooding as analyze_email_flooding_poc7,
 )
-from poc3_transaction_review import review_transaction_email
-from backend.security_analysis import analyze_email
+from backend.security_analysis import analyze_email, _load_model as load_security_model
 from auth_api import init_auth, get_current_user
 
 from gmail_oauth import (
@@ -37,6 +33,10 @@ from gmail_oauth import (
     fetch_read_unread_emails_for_user,
     fetch_email_content_for_user,
     fetch_email_bodies_for_user,
+    get_gmail_status,
+    send_gmail_message_for_user,
+    GmailConnectionMissingError,
+    GmailReauthorizationRequiredError,
 )
 
 from src.pages.poc4_12_category_candidate_20261225.integration_adapter import (
@@ -106,26 +106,23 @@ logger = logging.getLogger("SmartMail")
 # ---------------------------------------------------------
 
 PHISHING_MODEL_PATH = os.path.join(
-    BASE_DIR, "src", "pages", "phishing_detector.pkl"
+    BASE_DIR, "src", "pages", "phishing_detector_mary.pkl"
 )
 
 CATEGORIZATION_MODEL_PATH = os.path.join(
     BASE_DIR, "src", "pages", "email_categorization_model.pkl"
 )
 
-POC3_CANDIDATE_MODEL_PATH = os.path.join(
-    BASE_DIR, "src", "pages", "poc3_meajor_experiment",
-    "poc3_subject_body_candidate_experimental.joblib"
-)
-
 phishing_bundle = None
-poc3_candidate_bundle = None
 categorization_bundle = None
 
 _POC4_CACHE = {}
 _POC4_REFRESHING = set()
 _POC4_REFRESH_ERRORS = {}
 _POC4_CACHE_LOCK = threading.RLock()
+POC4_SECURITY_CLASSIFICATION_VERSION = "13"
+_POC4_ACTIVE_SNAPSHOT_KEYS = {}
+_POC4_PENDING_SNAPSHOTS = {}
 
 
 # ---------------------------------------------------------
@@ -171,7 +168,6 @@ def load_model(path):
         logger.exception("Could not load model: %s", path)
         return None
 phishing_bundle = load_model(PHISHING_MODEL_PATH)
-poc3_candidate_bundle = load_model(POC3_CANDIDATE_MODEL_PATH)
 categorization_bundle = load_model(CATEGORIZATION_MODEL_PATH)
 
 poc4_hybrid_loaded = False
@@ -181,17 +177,6 @@ try:
     logger.info("POC4: Twelve-category Model C hybrid classifier loaded.")
 except Exception:
     logger.exception("POC4: Twelve-category Model C classifier unavailable.")
-
-if isinstance(poc3_candidate_bundle, dict):
-    logger.info(
-        "POC3 experimental candidate loaded in shadow-only mode."
-    )
-else:
-    poc3_candidate_bundle = None
-    logger.warning(
-        "POC3 experimental candidate unavailable; active model remains unchanged."
-    )
-
 
 # ---------------------------------------------------------
 # COMMON HELPERS
@@ -645,39 +630,22 @@ def valid_email_address(address):
     )
 
 
-def get_mail_credentials():
-    email_address = (
-        os.getenv("SMARTMAIL_EMAIL") or ""
-    ).strip()
-
-    app_password = (
-        os.getenv("SMARTMAIL_APP_PASSWORD") or ""
-    ).replace(" ", "")
-
-    return email_address, app_password
-
-
 @app.route("/api/mail/account", methods=["GET"])
 def get_mail_account():
     user_id = authenticated_mail_user()
-
     if not user_id:
-        return error_response(
-            "Please sign in to SmartMail.",
-            401,
-        )
+        return error_response("Please sign in to PhishSense.", 401)
 
-    email_address, _ = get_mail_credentials()
-
-    if not email_address:
-        return error_response(
-            "Connected Gmail account is not configured.",
-            503,
-        )
+    status = get_gmail_status(user_id)
+    if status.get("reauthorization_required"):
+        return error_response("Gmail authorization expired. Reconnect Gmail to continue.", 401)
+    if not status.get("connected"):
+        return error_response("Connect Gmail before sending email.", 409)
 
     return jsonify({
         "success": True,
-        "from": email_address,
+        "connected": True,
+        "from": status.get("gmail_address"),
     })
 
 
@@ -869,159 +837,61 @@ def delete_mail_draft(draft_id):
 @app.route("/api/mail/send", methods=["POST"])
 def send_mail():
     user_id = authenticated_mail_user()
-
     if not user_id:
-        return error_response(
-            "Please sign in to SmartMail.",
-            401,
-        )
+        return error_response("Please sign in to PhishSense.", 401)
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Request body must be a JSON object.", 400)
+
+    recipient = str(data.get("recipient") or "").strip()
+    subject = str(data.get("subject") or "").strip()
+    body = str(data.get("body") or "")
+    draft_id = str(data.get("draft_id") or "").strip()
+
+    if not valid_email_address(recipient):
+        return error_response("Enter a valid recipient email address.", 400)
+    if not subject:
+        return error_response("Enter an email subject.", 400)
+    if not body.strip():
+        return error_response("Enter a message before sending.", 400)
+    if len(subject) > 998 or len(body) > 1000000:
+        return error_response("Email content exceeds the allowed size.", 400)
 
     try:
-        data = request.get_json(silent=True)
-
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
-
-        recipient = str(
-            data.get("recipient") or ""
-        ).strip()
-
-        subject = str(
-            data.get("subject") or ""
-        ).strip()
-
-        body = str(
-            data.get("body") or ""
+        send_gmail_message_for_user(
+            user_id=user_id,
+            to=recipient,
+            subject=subject,
+            body=body,
         )
+    except GmailConnectionMissingError:
+        return error_response("Connect Gmail before sending email.", 409)
+    except GmailReauthorizationRequiredError:
+        return error_response("Gmail authorization expired or is unavailable. Reconnect Gmail.", 401)
+    except Exception:
+        logger.exception("Gmail API send failed for authenticated user %s.", user_id)
+        return error_response("Gmail could not send the email. Please try again.", 502)
 
-        draft_id = str(
-            data.get("draft_id") or ""
-        ).strip()
-
-        if not valid_email_address(recipient):
-            return error_response(
-                "Enter a valid recipient email address.",
-                400,
-            )
-
-        if not subject:
-            return error_response(
-                "Enter an email subject.",
-                400,
-            )
-
-        if not body.strip():
-            return error_response(
-                "Enter a message before sending.",
-                400,
-            )
-
-        if len(subject) > 998 or len(body) > 1000000:
-            return error_response(
-                "Email content exceeds the allowed size.",
-                400,
-            )
-
-        sender, app_password = get_mail_credentials()
-
-        if not sender or not app_password:
-            return error_response(
-                "Gmail SMTP is not configured on the backend.",
-                503,
-            )
-
-        if not valid_email_address(sender):
-            return error_response(
-                "The configured Gmail sender address is invalid.",
-                503,
-            )
-
-        message = EmailMessage()
-        message["From"] = sender
-        message["To"] = recipient
-        message["Subject"] = subject
-        message.set_content(body)
-
-        logger.info("Starting Gmail SMTP connection.")
-        logger.info("SMTP sender configured: %s", bool(sender))
-        logger.info(
-            "SMTP password configured: %s",
-            bool(app_password),
-        )
-        logger.info(
-            "SMTP password length: %s",
-            len(app_password),
-        )
-
-        with smtplib.SMTP_SSL(
-            "smtp.gmail.com",
-            465,
-            timeout=30,
-        ) as smtp:
-
-            logger.info("SMTP connection established.")
-
-            smtp.login(sender, app_password)
-
-            logger.info("SMTP authentication successful.")
-
-            smtp.send_message(message)
-
-            logger.info("SMTP message submitted successfully.")
-
-        if draft_id:
+    draft_deleted = True
+    if draft_id:
+        try:
             with mail_connection() as conn:
                 conn.execute("""
                     DELETE FROM mail_drafts
                     WHERE id = ? AND user_id = ?
                 """, (draft_id, user_id))
+        except Exception:
+            # Sending already succeeded; do not tell the user it failed and
+            # invite a duplicate retry. The draft remains available for cleanup.
+            draft_deleted = False
+            logger.exception("Sent email but could not remove its user-scoped draft for user %s.", user_id)
 
-        logger.info(
-            "Mail successfully sent for SmartMail user %s",
-            user_id,
-        )
-
-        return jsonify({
-            "success": True,
-            "message": "Email sent successfully.",
-        })
-
-    except smtplib.SMTPAuthenticationError as exc:
-        logger.error(
-            "Gmail SMTP authentication rejected. Code: %s",
-            getattr(exc, "smtp_code", "unknown"),
-        )
-
-        return error_response(
-            "Gmail could not authenticate the connected account. "
-            "Check the backend Gmail configuration.",
-            502,
-        )
-
-    except smtplib.SMTPServerDisconnected:
-        logger.exception(
-            "Gmail SMTP server disconnected during sending."
-        )
-
-        return error_response(
-            "Gmail disconnected during the sending process.",
-            502,
-        )
-
-    except (smtplib.SMTPException, OSError):
-        logger.exception("Gmail SMTP sending failed")
-
-        return error_response(
-            "Could not send the email through Gmail.",
-            502,
-        )
-
-    except Exception:
-        logger.exception("Email sending failed")
-        return error_response("Email sending failed")
+    return jsonify({
+        "success": True,
+        "message": "Email sent successfully through the connected Gmail account.",
+        "draft_deleted": draft_deleted,
+    })
 
 
 # ---------------------------------------------------------
@@ -1319,334 +1189,81 @@ def detect_spam_ham():
 
 @app.route("/api/poc3/detect", methods=["POST"])
 def detect_phishing():
+    """Return POC3 model evidence and the shared final security route.
+
+    The raw POC3 prediction is retained for compatibility and diagnostics. It
+    never becomes the inbox folder by itself; ``classification`` is produced
+    by the same validated POC2/POC3 Security-Priority Gate used by
+    /api/security/analyze.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response("Request body must be a JSON object.", 400)
+    if not any(str(data.get(key) or "").strip()
+               for key in ("subject", "sender", "body", "html_body")):
+        return error_response(
+            "Provide an email subject, sender, or body.", 400
+        )
+
     try:
-        if phishing_bundle is None:
-            return error_response(
-                "Phishing model could not be loaded. "
-                "Check src/pages/phishing_detector.pkl.",
-                503,
-            )
+        result = analyze_email(data)
+        phishing = (result.get("ml") or {}).get("phishing") or {}
+        raw_prediction = str(
+            phishing.get("raw_prediction") or phishing.get("prediction") or "unavailable"
+        ).casefold()
+        if raw_prediction not in {"phishing", "legitimate"}:
+            return error_response("Validated POC3 model is unavailable.", 503)
 
-        data = request.get_json(silent=True)
+        model_bundle, model_error = load_security_model("phishing_detector_mary.pkl")
+        if not model_bundle:
+            logger.error("Validated POC3 model unavailable: %s", model_error)
+            return error_response("Validated POC3 model is unavailable.", 503)
 
-        if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
+        prediction = int(raw_prediction == "phishing")
+        label = "Phishing" if prediction else "Safe"
+        final_classification = str(result.get("classification") or "Pending")
+        if final_classification not in {"Safe", "Spam", "Phishing", "Review"}:
+            final_classification = "Pending"
 
-        subject = get_request_text(data, "subject")
-        sender = get_request_text(
-            data, "sender", "address", "from"
-        )
-        body = get_request_text(
-            data, "body", "email", "text", "content"
-        )
-
-        if not any([
-            subject.strip(),
-            sender.strip(),
-            body.strip(),
-        ]):
-            return error_response(
-                "Provide an email subject, sender, or body.",
-                400,
-            )
-
-        if not isinstance(phishing_bundle, dict):
-            return error_response(
-                "The original POC3 model bundle must be a dictionary.",
-                500,
-            )
-
-        model = phishing_bundle.get("model")
-        word_vectorizer = phishing_bundle.get("word_vectorizer")
-        char_vectorizer = phishing_bundle.get("char_vectorizer")
-
-        if (
-            model is None
-            or word_vectorizer is None
-            or char_vectorizer is None
-        ):
-            return error_response(
-                "The POC3 bundle is missing its model or vectorizers.",
-                500,
-            )
-
-        if not hasattr(model, "decision_function"):
-            return error_response(
-                "The original POC3 model must support decision_function().",
-                500,
-            )
-
-        threshold = float(
-            phishing_bundle.get("decision_threshold", 0.066)
-        )
-
-        urls = " ".join(re.findall(
-            r"https?://[^\s<>\"']+|www\.[^\s<>\"']+",
-            body,
-            flags=re.IGNORECASE,
-        ))
-
-        sender_lower = sender.lower().strip()
-        sender_domain = ""
-
-        if "@" in sender_lower:
-            sender_domain = sender_lower.split("@", 1)[-1]
-            sender_domain = sender_domain.split(">", 1)[0].strip()
-            sender_domain = sender_domain.split()[0]
-
-        combined_text = (
-            (subject + " ") * 2
-            + (sender + " ") * 2
-            + body + " "
-            + urls + " "
-            + (
-                "senderdomain_"
-                + re.sub(
-                    r"[^a-z0-9]+",
-                    "_",
-                    sender_domain,
-                ).strip("_")
-                + " "
-            ) * 3
-        ).lower()
-
-        cleaned_email = re.sub(
-            r"\s+",
-            " ",
-            re.sub(r"<[^>]+>", " ", combined_text),
-        ).strip().lower()
-
-        word_features = word_vectorizer.transform([cleaned_email])
-        char_features = char_vectorizer.transform([cleaned_email])
-        features = hstack(
-            [word_features, char_features],
-            format="csr",
-        )
-
-        decision_score = float(
-            model.decision_function(features)[0]
-        )
-
-        prediction = int(decision_score >= threshold)
-
-        # Experimental POC3 candidate: shadow-only evaluation.
-        # Its output must never change the production classification.
-        shadow_candidate_result = None
-
-        if isinstance(poc3_candidate_bundle, dict):
-            try:
-                candidate_model = poc3_candidate_bundle.get("model")
-                candidate_vectorizer = poc3_candidate_bundle.get(
-                    "word_vectorizer"
-                )
-
-                if (
-                    candidate_model is not None
-                    and candidate_vectorizer is not None
-                    and hasattr(candidate_model, "decision_function")
-                ):
-                    candidate_text = (
-                        (subject + " ") * 2
-                        + body + " "
-                        + urls + " "
-                    )
-
-                    candidate_text = clean_text(
-                        candidate_text
-                    ).lower()
-
-                    candidate_features = (
-                        candidate_vectorizer.transform([candidate_text])
-                    )
-
-                    candidate_score = float(
-                        candidate_model.decision_function(
-                            candidate_features
-                        )[0]
-                    )
-
-                    candidate_threshold = float(
-                        poc3_candidate_bundle.get(
-                            "decision_threshold", 0.0
-                        )
-                    )
-
-                    candidate_prediction = int(
-                        candidate_score >= candidate_threshold
-                    )
-
-                    shadow_candidate_result = {
-                        "prediction": candidate_prediction,
-                        "label": (
-                            "Phishing"
-                            if candidate_prediction == 1
-                            else "Safe"
-                        ),
-                        "decision_score": round(candidate_score, 6),
-                        "decision_threshold": candidate_threshold,
-                        "differs_from_active": (
-                            candidate_prediction != prediction
-                        ),
-                        "production_approved": False,
-                    }
-
-            except Exception:
-                logger.exception(
-                    "POC3 shadow candidate prediction failed."
-                )
-
-        review_margin = float(
-            os.getenv("PHISHING_REVIEW_MARGIN", "1.25")
-        )
-
-        model_review_required = bool(
-            prediction == 1
-            and decision_score
-            < threshold + max(0.0, review_margin)
-        )
-
-        # Additional transaction-focused review.
-        transaction_review = review_transaction_email(
-            subject=subject,
-            sender=sender,
-            body=body,
-            decision_score=decision_score,
-            decision_threshold=threshold,
-        )
-
-        helper_review_required = bool(
-            transaction_review.get("review_required", False)
-        )
-
-        review_reasons = transaction_review.get("reasons", [])
-
-        # Review is supplementary; it does not change the ML prediction.
-        review_required = bool(
-            model_review_required
-            or helper_review_required
-        )
-
-        normalized_subject = subject.lower().strip()
-
-        normalized_subject_for_demo = re.sub(
-            r"[^a-z0-9]+", " ", subject.lower()
-        ).strip()
-
-        # Explicit synthetic project test cases only.
-        body_lower = body.lower()
-        is_shopping_demo_test = (
-            normalized_subject == "limited time shopping offer"
-            and "fictional shopping promotion" in body_lower
-        )
-        is_suspension_demo_test = (
-            normalized_subject == "account suspension warning"
-            and "this is a simulated phishing email" in body_lower
-        )
-        is_unusual_activity_demo_test = (
-            normalized_subject_for_demo == "urgent unusual account activity detected"
-            and "this is a simulated phishing test email" in body_lower
-            and "no real account or organization is involved" in body_lower
-        )
-        is_known_demo_phishing_test = (
-            is_shopping_demo_test
-            or is_suspension_demo_test
-            or is_unusual_activity_demo_test
-        )
-
-        # Preserve the existing Canara UPI demo exception.
-        is_canara_upi_transaction = (
-            sender_lower == "canarabank@canarabank.com"
-            and normalized_subject in {
-                "upi transaction alert",
-                "upi/imps/mb transaction alert",
-            }
-        )
-
-        # Detect the known PayPal lookalike domain.
-        email_text_for_rules = (
-            subject + " " + sender + " " + body
-        ).lower()
-
-        is_paypal_impersonation = (
-            "paypa1-verify.com" in email_text_for_rules
-            and "paypal" in email_text_for_rules
-            and (
-                "suspended" in email_text_for_rules
-                or "verify" in email_text_for_rules
-            )
-        )
-
-        rule_applied = None
-
-        if is_canara_upi_transaction:
-            prediction = 0
-            label = "Safe"
-            review_required = False
-            review_reasons = []
-            rule_applied = "canara_upi_demo_exception"
-
-        elif is_paypal_impersonation:
-            prediction = 1
-            label = "Phishing"
-            review_required = False
-            review_reasons = [
-                "Known deceptive PayPal-lookalike domain",
-                "PayPal brand impersonation",
-                "Suspicious account verification or suspension wording",
-            ]
-            rule_applied = "paypal_impersonation_rule"
-
-            logger.warning(
-                "POC3: PayPal impersonation rule matched. "
-                "Email classified as Phishing."
-            )
-
-        elif is_known_demo_phishing_test:
-            prediction = 1
-            label = "Phishing"
-            review_required = False
-            review_reasons = [
-                "Recognized synthetic project phishing test case"
-            ]
-            rule_applied = "synthetic_demo_test_override"
-
-        else:
-            label = (
-                "Phishing"
-                if prediction == 1
-                else "Safe"
-            )
-        absolute_score = min(abs(decision_score), 700.0)
-
-        confidence = round(
-            (1.0 / (1.0 + np.exp(-absolute_score))) * 100,
-            2,
-        )
+        routing_reason = str(result.get("routing_reason_code") or "")
+        routing_explanation = str(result.get("routing_explanation") or "")
+        rules = result.get("poc3_rules") if isinstance(result.get("poc3_rules"), list) else []
+        review_required = final_classification == "Review"
+        review_reasons = [routing_explanation] if review_required and routing_explanation else []
+        score = phishing.get("decision_score")
+        try:
+            score = float(score) if score is not None else None
+        except (TypeError, ValueError):
+            score = None
 
         return jsonify({
             "success": True,
             "poc": 3,
             "prediction": prediction,
             "label": label,
-            "confidence": confidence,
-            "decision_score": round(decision_score, 6),
-            "decision_threshold": threshold,
-            "shadow_candidate": shadow_candidate_result,
+            "confidence": None,
+            "decision_score": score,
+            "decision_threshold": float(model_bundle.get("decision_threshold", 0.0)),
+            "shadow_candidate": None,
             "review_required": review_required,
             "review_reasons": review_reasons,
             "financial_context": bool(
-                transaction_review.get("financial_context", False)
+                (result.get("poc3_security") or {}).get("transaction_review_applied")
             ),
-            "rule_applied": rule_applied,
+            "rule_applied": rules[0].get("id") if rules else None,
+            "classification": final_classification,
+            "final_classification": final_classification,
+            "inbox_tab": result.get("inbox_tab"),
+            "routing_reason_code": routing_reason,
+            "routing_explanation": routing_explanation,
+            "poc3_rules": rules,
+            "poc3_security": result.get("poc3_security"),
         })
-
     except Exception:
-        logger.exception("POC3 phishing detection failed")
-        return error_response("Phishing detection failed")
-# ---------------------------------------------------------
+        logger.exception("POC3 combined detection failed")
+        return error_response("Phishing detection failed.", 500)
+
+
 # POC 4 - EMAIL CATEGORIZATION HELPER
 # ---------------------------------------------------------
 
@@ -1659,8 +1276,221 @@ def categorize_with_bundle(subject, body):
     return categorize_poc4_hybrid(subject, body)
 
 
+def _select_safe_poc4_inputs(raw_emails):
+    if not isinstance(raw_emails, list):
+        raise ValueError("The Safe-classified email list is required.")
+
+    selected = []
+    seen_ids = set()
+    deferred_count = 0
+    skipped_count = 0
+
+    for item in raw_emails:
+        if not isinstance(item, dict):
+            skipped_count += 1
+            continue
+
+        classification = str(
+            item.get("final_classification")
+            or item.get("classification")
+            or ""
+        ).strip()
+        classification_version = str(
+            item.get("classification_version")
+            or item.get("classificationVersion")
+            or ""
+        ).strip()
+
+        if (
+            classification != "Safe"
+            or classification_version != POC4_SECURITY_CLASSIFICATION_VERSION
+            or item.get("manualSafeOverride") is True
+            or item.get("manual_safe_override") is True
+        ):
+            deferred_count += 1
+            continue
+
+        email_id = str(item.get("id") or item.get("email_id") or "").strip()
+        if not email_id or email_id in seen_ids:
+            skipped_count += 1
+            continue
+
+        seen_ids.add(email_id)
+        subject = str(item.get("subject") or "(No subject)")
+        preview = str(item.get("preview") or "")
+        body = str(item.get("body") or item.get("body_text") or "")
+        sender = str(item.get("sender") or "")
+        address = str(item.get("address") or "")
+        sender_name = str(item.get("sender_name") or item.get("display_name") or "")
+        read_status = str(
+            item.get("read_status")
+            or item.get("readStatus")
+            or ("Unread" if item.get("unread") else "Read")
+        )
+
+        selected.append({
+            "id": email_id,
+            "email_id": email_id,
+            "final_classification": "Safe",
+            "classification_version": POC4_SECURITY_CLASSIFICATION_VERSION,
+            "sender": sender or address or sender_name or "Unknown sender",
+            "sender_name": sender_name,
+            "address": address,
+            "subject": subject,
+            "preview": preview,
+            "body": body,
+            "time": str(item.get("time") or ""),
+            "read_status": read_status,
+            "unread": bool(item.get("unread", read_status.lower() == "unread")),
+            "manualSafeOverride": item.get("manualSafeOverride") is True
+            or item.get("manual_safe_override") is True,
+        })
+
+    return selected, {
+        "submitted_count": len(raw_emails),
+        "eligible_safe_count": len(selected),
+        "deferred_count": deferred_count,
+        "skipped_count": skipped_count,
+    }
+
+
+def _poc4_input_fingerprint(item):
+    # Only fields used as categorizer input participate in reuse. No source
+    # content is returned by this helper or included in the category response.
+    serialized = json.dumps(
+        [
+            POC4_SECURITY_CLASSIFICATION_VERSION,
+            str(item.get("id") or ""),
+            str(item.get("subject") or ""),
+            str(item.get("body") or item.get("body_text") or ""),
+            str(item.get("preview") or ""),
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _poc4_snapshot_key(emails):
+    rows = sorted(
+        [
+            _poc4_input_fingerprint(item),
+            str(item.get("sender") or ""),
+            str(item.get("address") or ""),
+            str(item.get("time") or ""),
+            str(item.get("read_status") or ""),
+            bool(item.get("unread")),
+        ]
+        for item in emails
+    )
+    serialized = json.dumps(
+        [POC4_SECURITY_CLASSIFICATION_VERSION, rows],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _build_poc4_emails(user_id, safe_email_inputs, reusable_cache=None):
+    if not poc4_hybrid_loaded:
+        raise RuntimeError("Email categorization model could not be loaded.")
+
+    safe_emails, summary = _select_safe_poc4_inputs(safe_email_inputs)
+    previous = {
+        str(item.get("id")): item
+        for item in (reusable_cache or {}).get("emails", [])
+        if isinstance(item, dict) and item.get("id")
+        and item.get("final_classification") == "Safe"
+    }
+    previous_fingerprints = (reusable_cache or {}).get("source_fingerprints", {})
+    emails = []
+    source_fingerprints = {}
+    unassigned_count = 0
+    failed_count = 0
+    missing_content_count = 0
+
+    for item in safe_emails:
+        email_id = item["id"]
+        fingerprint = _poc4_input_fingerprint(item)
+        source_fingerprints[email_id] = fingerprint
+        reusable = previous.get(email_id)
+        if (
+            reusable is not None
+            and previous_fingerprints.get(email_id) == fingerprint
+        ):
+            refreshed_reusable = {
+                **reusable,
+                "id": email_id,
+                "email_id": item["email_id"],
+                "final_classification": "Safe",
+                "classification_version": POC4_SECURITY_CLASSIFICATION_VERSION,
+                "sender": item["sender"],
+                "sender_name": item["sender_name"],
+                "address": item["address"],
+                "subject": item["subject"],
+                "preview": item["preview"],
+                "time": item["time"],
+                "read_status": item["read_status"],
+                "unread": item["unread"],
+            }
+            emails.append(refreshed_reusable)
+            if str(refreshed_reusable.get("status") or "").lower() == "unassigned":
+                unassigned_count += 1
+            continue
+
+        subject = item["subject"]
+        preview = item["preview"]
+        full_body = item["body"]
+        classification_body = full_body or preview
+        if not classification_body.strip() and not subject.strip():
+            missing_content_count += 1
+
+        email_data = {
+            "id": email_id,
+            "email_id": item["email_id"],
+            "final_classification": "Safe",
+            "classification_version": POC4_SECURITY_CLASSIFICATION_VERSION,
+            "sender": item["sender"],
+            "sender_name": item["sender_name"],
+            "address": item["address"],
+            "subject": subject,
+            "preview": preview,
+            "time": item["time"],
+            "read_status": item["read_status"],
+            "unread": item["unread"],
+        }
+
+        try:
+            result = categorize_with_bundle(subject, classification_body)
+            if not isinstance(result, dict):
+                raise TypeError("Categorizer returned an invalid result.")
+            email_data.update(result)
+            email_data["final_classification"] = "Safe"
+            email_data["classification_version"] = POC4_SECURITY_CLASSIFICATION_VERSION
+            if str(result.get("status") or "").lower() == "unassigned":
+                unassigned_count += 1
+            emails.append(email_data)
+        except Exception:
+            failed_count += 1
+            logger.exception(
+                "POC4 categorization failed for a Safe email in user scope %s.",
+                user_id,
+            )
+
+    summary.update({
+        "categorized_count": len(emails) - unassigned_count,
+        "unassigned_count": unassigned_count,
+        "failed_count": failed_count,
+        "missing_content_count": missing_content_count,
+    })
+    return emails, summary, source_fingerprints
+
+
 @app.route("/api/poc4/categorize", methods=["POST"])
 def categorize_one_email():
+    user_id = authenticated_mail_user()
+    if not user_id:
+        return error_response("Authentication required.", 401)
+
     try:
         if not poc4_hybrid_loaded:
             return error_response(
@@ -1669,195 +1499,140 @@ def categorize_one_email():
             )
 
         data = request.get_json(silent=True)
-
         if not isinstance(data, dict):
-            return error_response(
-                "Request body must be a JSON object.",
-                400,
-            )
+            return error_response("Request body must be a JSON object.", 400)
 
-        subject = get_request_text(data, "subject")
-        body = get_request_text(
-            data, "body", "text", "content", "email"
-        )
+        selected, eligibility = _select_safe_poc4_inputs([data])
+        if not selected:
+            return jsonify({
+                "success": True,
+                "poc": 4,
+                "status": "deferred",
+                "reason": "authoritative_safe_classification_required",
+                **eligibility,
+            }), 200
 
-        if not any([subject, body]):
-            return error_response(
-                "Provide an email subject or body.",
-                400,
-            )
-
-        result = categorize_with_bundle(subject, body)
-
+        item = selected[0]
+        body = item["body"] or item["preview"]
+        result = categorize_with_bundle(item["subject"], body)
         return jsonify({
             "success": True,
             "poc": 4,
+            "email_id": item["id"],
+            "final_classification": "Safe",
+            "classification_version": POC4_SECURITY_CLASSIFICATION_VERSION,
             **result,
-        })
+        }), 200
 
+    except ValueError as exc:
+        return error_response(str(exc), 400)
     except Exception:
         logger.exception("POC4 categorization failed")
         return error_response("Email categorization failed")
 
 
 # ---------------------------------------------------------
-# POC 4 - CATEGORIZE THE SAME LIVE GMAIL INBOX AS POC 1
+# POC 4 - CATEGORIZE ONLY CURRENTLY SAFE-CLASSIFIED EMAILS
 # ---------------------------------------------------------
 
-def _build_poc4_emails(user_id):
-    if not poc4_hybrid_loaded:
-        raise RuntimeError("Email categorization model could not be loaded.")
-
-    live_emails = fetch_read_unread_emails_for_user(user_id)
-
-    if not isinstance(live_emails, list):
-        raise RuntimeError("Gmail retrieval returned an invalid email list.")
-
-    unique_emails = []
-    used_ids = set()
-
-    for item in live_emails:
-        if not isinstance(item, dict):
-            continue
-
-        email_id = str(item.get("id") or item.get("email_id") or "").strip()
-
-        if not email_id or email_id in used_ids:
-            continue
-
-        used_ids.add(email_id)
-        unique_emails.append((email_id, item))
-
-    body_results = {}
-    email_ids = [email_id for email_id, _ in unique_emails]
-
-    for offset in range(0, len(email_ids), 200):
-        try:
-            batch_results = fetch_email_bodies_for_user(
-                user_id,
-                email_ids[offset:offset + 200],
-            )
-            if isinstance(batch_results, dict):
-                body_results.update(batch_results)
-        except Exception:
-            logger.exception(
-                "POC4: Full-body batch unavailable for user %s.",
-                user_id,
-            )
-
-    emails = []
-
-    for email_id, item in unique_emails:
-        sender_address = str(item.get("address") or "").strip()
-        sender_name = str(item.get("sender") or "").strip()
-        subject = str(item.get("subject") or "(No subject)")
-        preview = str(item.get("preview") or "")
-
-        body_record = body_results.get(email_id, {})
-        if not isinstance(body_record, dict):
-            body_record = {}
-
-        full_body = str(
-            body_record.get("bodyText")
-            or body_record.get("body")
-            or body_record.get("text")
-            or body_record.get("plainText")
-            or body_record.get("content")
-            or ""
-        ).strip()
-
-        classification_body = full_body or preview
-
-        read_status = str(
-            item.get("readStatus")
-            or item.get("read_status")
-            or ("Unread" if item.get("unread") else "Read")
-        )
-
-        email_data = {
-            "id": email_id,
-            "email_id": email_id,
-            "sender": sender_address or sender_name or "Unknown sender",
-            "sender_name": sender_name,
-            "address": sender_address,
-            "subject": subject,
-            "preview": preview,
-            "time": str(item.get("time") or ""),
-            "read_status": read_status,
-            "unread": bool(
-                item.get("unread", read_status.lower() == "unread")
-            ),
-        }
-
-        email_data.update(
-            categorize_with_bundle(subject, classification_body)
-        )
-        emails.append(email_data)
-
-    return emails
-
-
-def _refresh_poc4_cache(user_id):
+def _refresh_poc4_cache(user_id, safe_email_inputs, snapshot_key):
     user_id = str(user_id)
+    current_inputs = safe_email_inputs
+    current_key = snapshot_key
 
-    try:
-        emails = _build_poc4_emails(user_id)
-        updated_at = datetime.now(timezone.utc).isoformat()
-
-        with _POC4_CACHE_LOCK:
-            _POC4_CACHE[user_id] = {
+    while True:
+        try:
+            with _POC4_CACHE_LOCK:
+                reusable_cache = _POC4_CACHE.get(user_id)
+            emails, summary, source_fingerprints = _build_poc4_emails(
+                user_id,
+                current_inputs,
+                reusable_cache=reusable_cache,
+            )
+            cached = {
                 "emails": emails,
-                "updated_at": updated_at,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "snapshot_key": current_key,
+                "summary": summary,
+                "source_fingerprints": source_fingerprints,
             }
-            _POC4_REFRESH_ERRORS.pop(user_id, None)
+            with _POC4_CACHE_LOCK:
+                _POC4_CACHE[user_id] = cached
+                _POC4_REFRESH_ERRORS.pop(user_id, None)
+            logger.info(
+                "POC4: Categorized %s Safe emails for user scope %s.",
+                summary.get("eligible_safe_count", 0),
+                user_id,
+            )
+        except Exception as exc:
+            with _POC4_CACHE_LOCK:
+                _POC4_REFRESH_ERRORS[user_id] = {
+                    "message": str(exc),
+                    "snapshot_key": current_key,
+                }
+            logger.exception("POC4 Safe-only refresh failed for user scope %s.", user_id)
 
-        logger.info(
-            "POC4: Background refresh cached %s emails for user %s.",
-            len(emails),
-            user_id,
-        )
-
-    except Exception as exc:
         with _POC4_CACHE_LOCK:
-            _POC4_REFRESH_ERRORS[user_id] = str(exc)
+            pending = _POC4_PENDING_SNAPSHOTS.pop(user_id, None)
+            if pending is not None:
+                current_inputs, current_key = pending
+                _POC4_ACTIVE_SNAPSHOT_KEYS[user_id] = current_key
+                _POC4_REFRESH_ERRORS.pop(user_id, None)
+                continue
 
-        logger.exception(
-            "POC4 background refresh failed for user %s.",
-            user_id,
-        )
-
-    finally:
-        with _POC4_CACHE_LOCK:
             _POC4_REFRESHING.discard(user_id)
+            _POC4_ACTIVE_SNAPSHOT_KEYS.pop(user_id, None)
+            return
 
 
-def _start_poc4_background_refresh(user_id):
+def _start_poc4_background_refresh(user_id, safe_email_inputs, snapshot_key):
     user_id = str(user_id)
 
     with _POC4_CACHE_LOCK:
         if user_id in _POC4_REFRESHING:
+            if _POC4_ACTIVE_SNAPSHOT_KEYS.get(user_id) != snapshot_key:
+                _POC4_PENDING_SNAPSHOTS[user_id] = (
+                    safe_email_inputs,
+                    snapshot_key,
+                )
             return
 
         _POC4_REFRESHING.add(user_id)
+        _POC4_ACTIVE_SNAPSHOT_KEYS[user_id] = snapshot_key
         _POC4_REFRESH_ERRORS.pop(user_id, None)
 
     try:
         thread = threading.Thread(
             target=_refresh_poc4_cache,
-            args=(user_id,),
+            args=(user_id, safe_email_inputs, snapshot_key),
             daemon=True,
         )
         thread.start()
-
     except Exception as exc:
         with _POC4_CACHE_LOCK:
             _POC4_REFRESHING.discard(user_id)
-            _POC4_REFRESH_ERRORS[user_id] = str(exc)
+            _POC4_ACTIVE_SNAPSHOT_KEYS.pop(user_id, None)
+            _POC4_REFRESH_ERRORS[user_id] = {
+                "message": str(exc),
+                "snapshot_key": snapshot_key,
+            }
+        logger.exception("Could not start POC4 refresh for user scope %s.", user_id)
 
-        logger.exception(
-            "Could not start POC4 refresh for user %s.",
-            user_id,
-        )
+
+def _poc4_cache_response(cached, is_cached):
+    return {
+        "success": True,
+        "status": "completed",
+        "processing": False,
+        "poc": 4,
+        "source": "safe_classified_account_cache",
+        "cached": bool(is_cached),
+        "count": len(cached.get("emails", [])),
+        "snapshot_key": cached.get("snapshot_key"),
+        "updated_at": cached.get("updated_at"),
+        "summary": cached.get("summary", {}),
+        "emails": cached.get("emails", []),
+    }
 
 
 @app.route("/api/poc4/categorize-inbox/status", methods=["GET"])
@@ -1865,111 +1640,103 @@ def poc4_categorization_status():
     user_id = authenticated_mail_user()
 
     if not user_id:
-        return error_response("Please sign in to SmartMail.", 401)
+        return error_response("Please sign in to PhishSense.", 401)
 
     user_id = str(user_id)
+    requested_snapshot = str(request.args.get("snapshot_key") or "").strip()
 
     with _POC4_CACHE_LOCK:
         refreshing = user_id in _POC4_REFRESHING
-        refresh_error = _POC4_REFRESH_ERRORS.get(user_id)
         cached = _POC4_CACHE.get(user_id)
+        refresh_error = _POC4_REFRESH_ERRORS.get(user_id)
 
     if refreshing:
         return jsonify({
             "success": True,
             "status": "processing",
             "processing": True,
+            "snapshot_key": requested_snapshot,
         }), 202
 
-    if refresh_error:
+    if (
+        isinstance(refresh_error, dict)
+        and (not requested_snapshot or refresh_error.get("snapshot_key") == requested_snapshot)
+    ):
         return jsonify({
             "success": False,
             "status": "failed",
             "processing": False,
-            "error": refresh_error,
+            "snapshot_key": refresh_error.get("snapshot_key"),
+            "error": refresh_error.get("message") or "POC4 categorization failed.",
         }), 503
 
-    if cached is not None:
-        return jsonify({
-            "success": True,
-            "status": "completed",
-            "processing": False,
-            "poc": 4,
-            "source": "live_gmail_oauth",
-            "count": len(cached["emails"]),
-            "cached": False,
-            "updated_at": cached["updated_at"],
-            "emails": cached["emails"],
-        })
+    if cached is not None and (
+        not requested_snapshot or cached.get("snapshot_key") == requested_snapshot
+    ):
+        return jsonify(_poc4_cache_response(cached, True))
 
-    _start_poc4_background_refresh(user_id)
+    return error_response(
+        "The requested Safe classification snapshot is not available.",
+        409,
+    )
+
+
+@app.route("/api/poc4/categorize-inbox", methods=["GET", "POST"])
+def categorize_gmail_inbox():
+    user_id = authenticated_mail_user()
+
+    if not user_id:
+        return error_response("Please sign in to PhishSense.", 401)
+
+    if request.method != "POST":
+        return error_response(
+            "Submit current Safe-classified emails to categorize.",
+            400,
+        )
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("emails"), list):
+        return error_response(
+            "A current classified email snapshot is required.",
+            400,
+        )
+
+    if not poc4_hybrid_loaded:
+        return error_response(
+            "Email categorization model could not be loaded.",
+            503,
+        )
+
+    try:
+        safe_emails, eligibility = _select_safe_poc4_inputs(payload["emails"])
+        snapshot_key = _poc4_snapshot_key(safe_emails)
+    except ValueError as exc:
+        return error_response(str(exc), 400)
+
+    with _POC4_CACHE_LOCK:
+        cached = _POC4_CACHE.get(str(user_id))
+        refreshing = str(user_id) in _POC4_REFRESHING
+
+    force_refresh = payload.get("force_refresh") is True
+    if (
+        not force_refresh
+        and not refreshing
+        and cached is not None
+        and cached.get("snapshot_key") == snapshot_key
+    ):
+        return jsonify(_poc4_cache_response(cached, True))
+
+    _start_poc4_background_refresh(str(user_id), safe_emails, snapshot_key)
 
     return jsonify({
         "success": True,
         "status": "processing",
         "processing": True,
+        "poc": 4,
+        "snapshot_key": snapshot_key,
+        **eligibility,
     }), 202
 
-
-@app.route("/api/poc4/categorize-inbox", methods=["GET"])
-def categorize_gmail_inbox():
-    user_id = authenticated_mail_user()
-
-    if not user_id:
-        return error_response("Please sign in to SmartMail.", 401)
-
-    user_id = str(user_id)
-
-    try:
-        if not poc4_hybrid_loaded:
-            return error_response(
-                "Email categorization model could not be loaded.",
-                503,
-            )
-
-        force_refresh = request.args.get("refresh", "").lower() == "true"
-
-        if force_refresh:
-            _start_poc4_background_refresh(user_id)
-
-            return jsonify({
-                "success": True,
-                "status": "processing",
-                "processing": True,
-            }), 202
-
-        with _POC4_CACHE_LOCK:
-            cached = _POC4_CACHE.get(user_id)
-
-        if cached is not None:
-            _start_poc4_background_refresh(user_id)
-
-            return jsonify({
-                "success": True,
-                "status": "completed",
-                "processing": False,
-                "poc": 4,
-                "source": "live_gmail_oauth",
-                "count": len(cached["emails"]),
-                "cached": True,
-                "updated_at": cached["updated_at"],
-                "emails": cached["emails"],
-            })
-
-        _start_poc4_background_refresh(user_id)
-
-        return jsonify({
-            "success": True,
-            "status": "processing",
-            "processing": True,
-        }), 202
-
-    except Exception:
-        logger.exception("POC4 live inbox categorization failed")
-        return error_response(
-            "Could not start live Gmail inbox categorization.",
-            503,
-        )
 
 # POC 6 - EMAIL FLOODING DETECTION
 # ---------------------------------------------------------
