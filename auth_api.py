@@ -1,12 +1,19 @@
-
+﻿
 import os
+import hashlib
+import secrets
+import smtplib
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from urllib.parse import quote
+
 import sys
 import json
 import logging
 import secrets
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request, session
+from flask import Blueprint, current_app, jsonify, request, session
 from werkzeug.security import generate_password_hash, check_password_hash
 
 from google.auth.transport import requests as google_requests
@@ -45,13 +52,13 @@ for candidate in [FILE_DIR, *FILE_DIR.parents]:
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from database import auth_connection, using_postgres, AUTH_DB_PATH
+from database import auth_connection, mail_connection, using_postgres, AUTH_DB_PATH, MAIL_DB_PATH
 
 logger = logging.getLogger(__name__)
 
 SECRET_PATH = BASE_DIR / ".flask_session_secret"
 
-RP_ID = os.getenv("WEBAUTHN_RP_ID", "localhost")
+RP_ID = os.getenv("WEBAUTHN_RP_ID", "frank-camping-gibson-instructors.trycloudflare.com")
 RP_NAME = "PhishSense"
 
 GOOGLE_CLIENT_ID = (
@@ -66,11 +73,13 @@ ALLOWED_ORIGINS = {
         "WEBAUTHN_ALLOWED_ORIGINS",
         (
             "https://localhost:5173,"
+            "https://10.46.31.72:5173,"
             "https://localhost:5174,"
             "https://localhost:5175,"
             "https://127.0.0.1:5173,"
             "https://127.0.0.1:5174,"
-            "https://127.0.0.1:5175"
+            "https://127.0.0.1:5175,"
+            "https://frank-camping-gibson-instructors.trycloudflare.com"
         ),
     ).split(",")
     if origin.strip()
@@ -142,7 +151,9 @@ def user_response(user):
         "name": user["name"],
         "email": user["email"],
         "status": user["status"],
+        "profile_role": user["profile_role"] or "User",
         "two_factor_enabled": bool(user["two_factor_enabled"]),
+        "google_linked": bool(user["google_sub"])
     }
 
 
@@ -186,6 +197,11 @@ def initialize_database():
             connection.execute("""
                 ALTER TABLE users
                 ADD COLUMN IF NOT EXISTS google_sub TEXT
+            """)
+
+            connection.execute("""
+                ALTER TABLE users
+                ADD COLUMN IF NOT EXISTS profile_role TEXT DEFAULT 'User'
             """)
 
             connection.execute("""
@@ -251,6 +267,11 @@ def initialize_database():
                     ALTER TABLE users ADD COLUMN google_sub TEXT
                 """)
 
+
+            if "profile_role" not in columns:
+                connection.execute("""
+                    ALTER TABLE users ADD COLUMN profile_role TEXT DEFAULT 'User'
+                """)
             connection.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS
                 users_google_sub_unique
@@ -826,6 +847,13 @@ def update_profile():
 
     data = get_request_data()
     name = str(data.get("name", "")).strip()
+    profile_role = str(data.get("profile_role", user["profile_role"] or "User")).strip()
+
+    if not profile_role or len(profile_role) > 60:
+        return jsonify({
+            "success": False,
+            "message": "Account role must contain 1 to 60 characters.",
+        }), 400
 
     if not name:
         return jsonify({
@@ -844,10 +872,10 @@ def update_profile():
             connection.execute(
                 """
                 UPDATE users
-                SET name = ?
+                SET name = ?, profile_role = ?
                 WHERE user_id = ?
                 """,
-                (name, user["user_id"]),
+                (name, profile_role, user["user_id"]),
             )
 
             updated_user = connection.execute(
@@ -1353,8 +1381,331 @@ def change_password():
 
 
 # --------------------------------------------------
+# --------------------------------------------------
+# DELETE ACCOUNT
+# --------------------------------------------------
+
+@auth_bp.post("/api/auth/delete-account")
+def delete_account():
+    user = get_current_user()
+
+    if not user:
+        return jsonify({
+            "success": False,
+            "message": "Authentication required.",
+        }), 401
+
+    data = get_request_data()
+    google_sub = str(user["google_sub"] or "").strip()
+
+    if google_sub:
+        credential = str(data.get("credential", "")).strip()
+
+        if not credential or not GOOGLE_CLIENT_ID:
+            return jsonify({
+                "success": False,
+                "message": "Fresh Google verification is required.",
+            }), 400
+
+        try:
+            verified = id_token.verify_oauth2_token(
+                credential,
+                google_requests.Request(),
+                GOOGLE_CLIENT_ID,
+            )
+
+            if (
+                verified.get("aud") != GOOGLE_CLIENT_ID
+                or verified.get("email_verified") not in (True, "true")
+                or str(verified.get("sub", "")).strip() != google_sub
+            ):
+                raise ValueError("Google identity mismatch.")
+
+        except Exception:
+            logger.warning("Account deletion Google verification failed.")
+            return jsonify({
+                "success": False,
+                "message": "Google verification failed.",
+            }), 403
+
+    else:
+        password = str(data.get("currentPassword", ""))
+
+        if not check_password_hash(user["password_hash"], password):
+            return jsonify({
+                "success": False,
+                "message": "Current password is incorrect.",
+            }), 403
+
+    user_id = str(user["user_id"])
+
+    try:
+        from gmail_oauth import disconnect_gmail
+
+        # Remove Gmail tokens, caches, PKCE and watch-state records.
+        disconnect_gmail(user_id)
+
+        # Use the application's database wrapper for SQLite and PostgreSQL.
+        cleanup_targets = (
+            (auth_connection, (
+                "user_threat_scan_history",
+                "user_classification_feedback",
+            )),
+            (mail_connection, ("mail_drafts",)),
+        )
+
+        for connection_factory, tables in cleanup_targets:
+            with connection_factory() as conn:
+                for table in tables:
+                    if conn.postgres:
+                        exists = conn.execute(
+                            "SELECT 1 FROM information_schema.tables "
+                            "WHERE table_schema = current_schema() "
+                            "AND table_name = ?",
+                            (table,),
+                        ).fetchone()
+                    else:
+                        exists = conn.execute(
+                            "SELECT 1 FROM sqlite_master "
+                            "WHERE type = 'table' AND name = ?",
+                            (table,),
+                        ).fetchone()
+
+                    if exists:
+                        conn.execute(
+                            f"DELETE FROM {table} WHERE user_id = ?",
+                            (user_id,),
+                        )
+
+        # Delete the account last. Passkeys use ON DELETE CASCADE.
+        with get_db() as connection:
+            cursor = connection.execute(
+                "DELETE FROM users WHERE user_id = ?",
+                (user["user_id"],),
+            )
+
+            if cursor.rowcount != 1:
+                raise RuntimeError("Account record was not deleted.")
+
+        # Purge in-memory POC4/POC7 data after successful account deletion.
+        cleanup_runtime = current_app.extensions.get(
+            "account_deletion_cleanup"
+        )
+        if cleanup_runtime:
+            cleanup_runtime(user_id)
+
+        session.clear()
+
+        return jsonify({
+            "success": True,
+            "message": (
+                "Account and locally stored application data deleted. "
+                "Google authorization may need to be revoked separately."
+            ),
+        })
+
+    except Exception:
+        logger.exception("Account deletion failed for user %s.", user_id)
+        return jsonify({
+            "success": False,
+            "message": "Account deletion could not be completed. Contact support.",
+        }), 500
+
 # LOGOUT
 # --------------------------------------------------
+
+
+
+# --------------------------------------------------
+# PASSWORD RESET
+# --------------------------------------------------
+
+@auth_bp.post("/api/auth/password-reset/request")
+def password_reset_request():
+    data = get_request_data()
+    email = str(data.get("email", "")).strip()
+
+    generic = {
+        "success": True,
+        "message": "If an account exists for this email, password reset instructions have been sent."
+    }
+
+    if not email or "@" not in email:
+        return jsonify(generic), 200
+
+    try:
+        with get_db() as connection:
+            user = connection.execute(
+                """
+                SELECT user_id, email
+                FROM users
+                WHERE LOWER(email) = LOWER(?)
+                  AND LOWER(status) = 'active'
+                """,
+                (email,)
+            ).fetchone()
+
+        if not user:
+            return jsonify(generic), 200
+
+        token = secrets.token_urlsafe(40)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
+
+        with get_db() as connection:
+            if os.getenv("DATABASE_URL"):
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                        id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                        user_id BIGINT NOT NULL,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        expires_at TEXT NOT NULL,
+                        used_at TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY(user_id) REFERENCES users(user_id)
+                        ON DELETE CASCADE
+                    )
+                """)
+            else:
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        token_hash TEXT NOT NULL UNIQUE,
+                        expires_at TEXT NOT NULL,
+                        used_at TEXT,
+                        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                        FOREIGN KEY(user_id) REFERENCES users(user_id)
+                        ON DELETE CASCADE
+                    )
+                """)
+
+            connection.execute("""
+                UPDATE password_reset_tokens
+                SET used_at = ?
+                WHERE user_id = ? AND used_at IS NULL
+            """, (datetime.now(timezone.utc).isoformat(), user["user_id"]))
+
+            connection.execute("""
+                INSERT INTO password_reset_tokens
+                (user_id, token_hash, expires_at)
+                VALUES (?, ?, ?)
+            """, (
+                user["user_id"],
+                token_hash,
+                expires_at.isoformat()
+            ))
+
+        origin = request.headers.get("Origin", "").rstrip("/")
+        if origin not in ALLOWED_ORIGINS:
+            raise RuntimeError("Untrusted password-reset origin.")
+
+        reset_link = f"{origin}/?reset_token={quote(token)}"
+
+        body_text = (
+            "We received a request to reset your PhishSense password.\n\n"
+            f"Open this link to choose a new password:\n{reset_link}\n\n"
+            "This link expires in 30 minutes. If you did not request this, "
+            "you can ignore this email."
+        )
+
+        from gmail_oauth import send_gmail_message_for_user
+
+        send_gmail_message_for_user(
+            "2",
+            user["email"],
+            "PhishSense password reset",
+            body_text,
+        )
+
+        return jsonify(generic), 200
+
+    except Exception:
+        current_app.logger.exception("Password reset request failed")
+        return jsonify({
+            "success": False,
+            "error": "Could not send password reset instructions. Please try again."
+        }), 500
+
+
+@auth_bp.post("/api/auth/password-reset/confirm")
+def password_reset_confirm():
+    data = get_request_data()
+    token = str(data.get("token", "")).strip()
+    new_password = str(data.get("new_password", ""))
+
+    if not token or len(new_password) < 8:
+        return jsonify({
+            "success": False,
+            "error": "A valid reset token and password of at least 8 characters are required."
+        }), 400
+
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = datetime.now(timezone.utc)
+
+    try:
+        with get_db() as connection:
+            reset = connection.execute("""
+                SELECT id, user_id, expires_at
+                FROM password_reset_tokens
+                WHERE token_hash = ? AND used_at IS NULL
+            """, (token_hash,)).fetchone()
+
+            if not reset:
+                return jsonify({
+                    "success": False,
+                    "error": "This password-reset link is invalid or has expired."
+                }), 400
+
+            expiry = datetime.fromisoformat(str(reset["expires_at"]))
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+
+            if expiry <= now:
+                return jsonify({
+                    "success": False,
+                    "error": "This password-reset link is invalid or has expired."
+                }), 400
+
+            updated = connection.execute("""
+                UPDATE password_reset_tokens
+                SET used_at = ?
+                WHERE id = ? AND used_at IS NULL
+            """, (now.isoformat(), reset["id"]))
+
+            if updated.rowcount != 1:
+                return jsonify({
+                    "success": False,
+                    "error": "This password-reset link has already been used."
+                }), 400
+
+            connection.execute("""
+                UPDATE users
+                SET password_hash = ?
+                WHERE user_id = ?
+            """, (
+                generate_password_hash(new_password),
+                reset["user_id"]
+            ))
+
+            connection.execute("""
+                UPDATE password_reset_tokens
+                SET used_at = ?
+                WHERE user_id = ? AND used_at IS NULL
+            """, (now.isoformat(), reset["user_id"]))
+
+        return jsonify({
+            "success": True,
+            "message": "Your password has been reset successfully."
+        }), 200
+
+    except Exception:
+        current_app.logger.exception("Password reset confirmation failed")
+        return jsonify({
+            "success": False,
+            "error": "Could not reset your password. Please try again."
+        }), 500
+
 
 @auth_bp.post("/api/auth/logout")
 def logout():
@@ -1398,3 +1749,7 @@ def init_auth(app):
         "Google sign-in configured: %s",
         bool(GOOGLE_CLIENT_ID),
     )
+
+
+
+
