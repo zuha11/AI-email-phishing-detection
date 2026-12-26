@@ -1,4 +1,4 @@
-﻿
+
 /* =========================================
    GLOBAL
    ========================================= */
@@ -2745,3 +2745,15 @@ html[data-theme='dark'] .ai-engine-card > div {
 html[data-theme='dark'] .ai-engine-card, html[data-theme='dark'] .ai-engine-card > div { background: #30204F !important; background-image: none !important; border-color: #30204F !important; color: #ffffff !important; }
 
 html[data-theme='dark'] body #root .ai-engine-card, html[data-theme='dark'] body #root .ai-engine-card > div { background: #241044 !important; background-image: none !important; border-color: #241044 !important; color: #ffffff !important; }
+
+/* Black background only while a POC7 risk detail is open */
+html[data-theme="dark"] .main-content:has(.risk-detail-active) {
+  background: #000000 !important;
+  color: #ffffff !important;
+}
+
+html[data-theme="dark"] .spam-phishing-page.risk-detail-active {
+  background: #000000 !important;
+  color: #ffffff !important;
+  min-height: 100vh;
+}

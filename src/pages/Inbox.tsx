@@ -398,7 +398,7 @@ export default function Inbox({
     inbox: activeEmails.length,
     starred: activeEmails.filter((email) => starred.includes(email.id)).length,
     drafts: drafts.length,
-    bin: trashed.length,
+    bin: emails.filter((email) => trashed.includes(email.id)).length,
   };
 
   if (selected) {
@@ -688,7 +688,7 @@ export default function Inbox({
             >
               <SlidersHorizontal size={16} />
               Filter
-              <span>âŒ„</span>
+              
             </button>
 
             {filterOpen && (
@@ -790,7 +790,7 @@ export default function Inbox({
 
               <div className="inbox-message">
                 <strong>{email.subject}</strong>
-                <span> â€” {email.preview}</span>
+                <span> Ã¢â‚¬â€ {email.preview}</span>
               </div>
 
               {folder === "Drafts" ? (

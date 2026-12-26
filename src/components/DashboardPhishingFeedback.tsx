@@ -1,4 +1,4 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 import { API_BASE } from "../api";
 
 type Props = {
@@ -39,8 +39,12 @@ export default function DashboardPhishingFeedback({ emailId, subject }: Props) {
         throw new Error(result.error || result.message || "Feedback submission failed.");
       }
 
-      setMessage("Feedback submitted successfully.");
+      setMessage("Feedback submitted successfully!");
       setComment("");
+      window.setTimeout(() => {
+        setOpen(false);
+        window.dispatchEvent(new CustomEvent("phishsense-open-inbox"));
+      }, 900);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not submit feedback.");
     } finally {
@@ -107,27 +111,27 @@ export default function DashboardPhishingFeedback({ emailId, subject }: Props) {
               boxShadow: "0 20px 50px rgba(0,0,0,0.25)",
             }}
           >
-            <h3 style={{ color: "#172033", WebkitTextFillColor: "#172033" }}>Phishing feedback</h3>
-            <p style={{ color: "#172033", WebkitTextFillColor: "#172033" }}>{subject}</p>
+            <h3 style={{ color: "#ffffff", WebkitTextFillColor: "#ffffff" }}>Phishing feedback</h3>
+            <p style={{ color: "#ffffff", WebkitTextFillColor: "#ffffff" }}>{subject}</p>
 
-            <label style={{ display: "block", marginBottom: "12px", color: "#172033", WebkitTextFillColor: "#172033" }}>
+            <label style={{ display: "block", marginBottom: "12px", color: "#ffffff", WebkitTextFillColor: "#ffffff" }}>
               <input
                 type="radio"
                 name={`feedback-${emailId}`}
                 checked={feedbackType === "Helpful"}
                 onChange={() => setFeedbackType("Helpful")}
               />{" "}
-              Helpful
+              <span style={{ color: "#ffffff", WebkitTextFillColor: "#ffffff", opacity: 1, visibility: "visible", fontWeight: 600 }}>Helpful</span>
             </label>
 
-            <label style={{ display: "block", marginBottom: "16px", color: "#172033", WebkitTextFillColor: "#172033" }}>
+            <label style={{ display: "block", marginBottom: "16px", color: "#ffffff", WebkitTextFillColor: "#ffffff" }}>
               <input
                 type="radio"
                 name={`feedback-${emailId}`}
                 checked={feedbackType === "Not Helpful"}
                 onChange={() => setFeedbackType("Not Helpful")}
               />{" "}
-              Not Helpful
+              <span style={{ color: "#ffffff", WebkitTextFillColor: "#ffffff", opacity: 1, visibility: "visible", fontWeight: 600 }}>Not Helpful</span>
             </label>
 
             <textarea
