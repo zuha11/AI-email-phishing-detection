@@ -273,7 +273,7 @@ function Settings({
   const [accountStatus, setAccountStatus] = useState("");
   const [profileLoading, setProfileLoading] = useState(true);
   const [profileSaving, setProfileSaving] = useState(false);
-  const role = "";
+  const [role, setRole] = useState("User");
 
   // Load saved preferences when Settings mounts.
   const [preferences, setPreferences] = useState<SettingsPreferences>(
@@ -358,6 +358,7 @@ function Settings({
         setName(user?.name || "");
         setEmail(user?.email || "");
         setAccountStatus(user?.status || "Unknown");
+        setRole(user?.profile_role || "User");
       } catch (error) {
         if (active) {
           showNotice(
@@ -525,13 +526,14 @@ function Settings({
       const data = await authRequest(
         "/api/auth/profile",
         "PUT",
-        { name: trimmedName }
+        { name: trimmedName, profile_role: role.trim() }
       );
 
       if (data.user) {
         setName(data.user.name || trimmedName);
         setEmail(data.user.email || email);
         setAccountStatus(data.user.status || accountStatus);
+        setRole(data.user.profile_role || role.trim());
       } else {
         setName(trimmedName);
       }
@@ -1330,7 +1332,7 @@ function Settings({
 
             <label className="settings-label">
               Account role
-              <input value={role} readOnly />
+              <input value={role} onChange={(event) => setRole(event.target.value)} maxLength={60} />
             </label>
 
             <label className="settings-label">
