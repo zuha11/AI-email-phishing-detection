@@ -1,4 +1,4 @@
-﻿
+
 /* =========================================
    GLOBAL
    ========================================= */
@@ -2755,4 +2755,27 @@ html[data-theme="dark"] .spam-phishing-page.risk-detail-active {
   background: #000000 !important;
   color: #ffffff !important;
   min-height: 100vh;
+}
+
+/* Feedback dialog contrast in both themes */
+.feedback-contrast-dialog {
+  background-color: #ffffff;
+  color: #172033;
+}
+
+.feedback-contrast-dialog .feedback-contrast-copy,
+.feedback-contrast-dialog .feedback-contrast-choice {
+  color: #172033 !important;
+  -webkit-text-fill-color: #172033 !important;
+}
+
+html[data-theme="dark"] .feedback-contrast-dialog {
+  background-color: #1c1b29 !important;
+  color: #f4f0fa !important;
+}
+
+html[data-theme="dark"] .feedback-contrast-dialog .feedback-contrast-copy,
+html[data-theme="dark"] .feedback-contrast-dialog .feedback-contrast-choice {
+  color: #f4f0fa !important;
+  -webkit-text-fill-color: #f4f0fa !important;
 }

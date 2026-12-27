@@ -65,7 +65,7 @@ const SAMPLE_EMAIL: EmailItem = {
   id: "sample-email",
   sender: "SBI Net Banking",
   address: "noreply@sbi-secure-alerts.xyz",
-  subject: "URGENT: Your account has been suspended Ã¢â‚¬â€ Verify immediately",
+  subject: "URGENT: Your account has been suspended — Verify immediately",
   body: `Dear Customer,
 
 We have detected suspicious activity on your SBI account. Your account has been temporarily suspended for security reasons.

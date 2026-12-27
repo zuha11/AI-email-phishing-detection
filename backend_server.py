@@ -2,6 +2,7 @@
 import os
 import re
 import json
+import html
 import hashlib
 import uuid
 import sqlite3
@@ -33,6 +34,15 @@ from gmail_oauth import (
     fetch_read_unread_emails_for_user,
     fetch_email_content_for_user,
     fetch_email_bodies_for_user,
+    get_gmail_metadata_progress_for_user,
+    get_gmail_metadata_updates_for_user,
+    get_cached_gmail_inbox_for_user,
+    get_gmail_quota_retry_after_seconds_for_user,
+    ensure_gmail_body_fetch_for_user,
+    get_gmail_body_fetch_progress_for_user,
+    retry_gmail_body_fetch_for_user,
+    _start_gmail_background_refresh,
+    _load_email_body_cache,
     get_gmail_status,
     send_gmail_message_for_user,
     GmailConnectionMissingError,
@@ -378,6 +388,8 @@ def save_threat_history():
 # ---------------------------------------------------------
 
 FEEDBACK_DB = os.path.join(BASE_DIR, "auth_users.sqlite3")
+POC8_CORRECTION_VERSION = "1"
+POC8_FOLDER_OVERRIDE_VERSION = "1"
 
 
 def feedback_connection():
@@ -403,7 +415,52 @@ def feedback_connection():
         ON user_classification_feedback(user_id, updated_at)
     """)
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_classification_corrections (
+            user_id TEXT NOT NULL,
+            email_id TEXT NOT NULL,
+            original_classification TEXT NOT NULL,
+            corrected_classification TEXT NOT NULL CHECK (corrected_classification = 'SAFE'),
+            content_fingerprint TEXT NOT NULL,
+            analyzer_version TEXT NOT NULL,
+            correction_version TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, email_id)
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_classification_folder_overrides (
+            user_id TEXT NOT NULL,
+            email_id TEXT NOT NULL,
+            original_classification TEXT NOT NULL CHECK (original_classification = 'PHISHING'),
+            folder_override TEXT NOT NULL CHECK (folder_override = 'INBOX'),
+            content_fingerprint TEXT NOT NULL,
+            override_version TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, email_id)
+        )
+    """)
+
     return conn
+
+
+def _upsert_classification_feedback(conn, user_id, email_id, classification,
+                                    feedback_type, comment):
+    conn.execute("""
+        INSERT INTO user_classification_feedback (
+            user_id, email_id, classification, feedback_type, comment,
+            created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT(user_id, email_id, classification)
+        DO UPDATE SET
+            feedback_type = excluded.feedback_type,
+            comment = excluded.comment,
+            updated_at = CURRENT_TIMESTAMP
+    """, (user_id, email_id, classification, feedback_type, comment))
 
 
 @app.route("/api/feedback", methods=["POST"])
@@ -419,6 +476,8 @@ def submit_classification_feedback():
     email_id = str(data.get("email_id") or "").strip()
     classification = str(data.get("classification") or "").strip().upper()
     feedback_type = str(data.get("feedback_type") or "").strip().upper()
+    report_incorrect = data.get("report_incorrect") is True
+    move_to_inbox = data.get("move_to_inbox") is True
     comment = data.get("comment", "")
 
     if not email_id or len(email_id) > 512:
@@ -429,6 +488,25 @@ def submit_classification_feedback():
 
     if feedback_type not in {"HELPFUL", "NOT_HELPFUL"}:
         return error_response("Invalid feedback type.", 400)
+
+    if report_incorrect and (
+        feedback_type != "NOT_HELPFUL"
+        or classification not in {"SPAM", "PHISHING"}
+    ):
+        return error_response(
+            "Only a Not Helpful Spam or Phishing result can be reported for reassessment.",
+            400,
+        )
+
+    if move_to_inbox and (
+        feedback_type != "NOT_HELPFUL"
+        or not report_incorrect
+        or classification != "PHISHING"
+    ):
+        return error_response(
+            "Moving a message to Inbox requires confirmation on a Not Helpful Phishing report.",
+            400,
+        )
 
     if not isinstance(comment, str):
         return error_response("Comment must be text.", 400)
@@ -464,42 +542,180 @@ def submit_classification_feedback():
             503,
         )
 
+    if move_to_inbox:
+        canonical_payload = _poc8_canonical_security_payload(owned_email)
+        if not any(str(canonical_payload.get(key) or "").strip()
+                   for key in ("subject", "sender", "body", "html_body")):
+            return error_response(
+                "The selected email has no readable content for reassessment.",
+                422,
+            )
+
+        fingerprint = _poc8_content_fingerprint(canonical_payload)
+        conn = feedback_connection()
+        try:
+            _upsert_classification_feedback(
+                conn, user_id, email_id, classification, feedback_type, comment
+            )
+            conn.execute("""
+                INSERT INTO user_classification_folder_overrides (
+                    user_id, email_id, original_classification,
+                    folder_override, content_fingerprint, override_version,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'PHISHING', 'INBOX', ?, ?,
+                          CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id, email_id) DO UPDATE SET
+                    original_classification = 'PHISHING',
+                    folder_override = 'INBOX',
+                    content_fingerprint = excluded.content_fingerprint,
+                    override_version = excluded.override_version,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (
+                user_id, email_id, fingerprint, POC8_FOLDER_OVERRIDE_VERSION,
+            ))
+            conn.execute(
+                "DELETE FROM user_classification_corrections WHERE user_id = ? AND email_id = ?",
+                (user_id, email_id),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            logger.exception(
+                "Could not save the user-authorized Inbox move for user %s.",
+                user_id,
+            )
+            return error_response("Could not save the Inbox move. Please try again.")
+        finally:
+            conn.close()
+
+        return jsonify({
+            "success": True,
+            "message": "Moved to Inbox by user. The Phishing classification and security warning remain.",
+            "email_id": email_id,
+            "classification": classification,
+            "feedback_type": feedback_type,
+            "correction": {
+                "status": "MOVED_TO_INBOX_BY_USER",
+                "applied": True,
+                "email_id": email_id,
+                "classification": "Phishing",
+                "folder_override": "INBOX",
+                "message": "Moved to Inbox by user. The Phishing classification and security warning remain.",
+            },
+        })
+
+    correction_result = None
+    if report_incorrect:
+        canonical_payload = _poc8_canonical_security_payload(owned_email)
+        if not any(str(canonical_payload.get(key) or "").strip()
+                   for key in ("subject", "sender", "body", "html_body")):
+            return error_response(
+                "The selected email has no readable content for reassessment.",
+                422,
+            )
+
+        try:
+            analysis = analyze_email(canonical_payload)
+            fresh_classification = str(
+                analysis.get("classification") or ""
+            ).strip().upper() if isinstance(analysis, dict) else ""
+            if fresh_classification == "SAFE":
+                fingerprint = _poc8_content_fingerprint(canonical_payload)
+                conn = feedback_connection()
+                try:
+                    conn.execute("""
+                        INSERT INTO user_classification_corrections (
+                            user_id, email_id, original_classification,
+                            corrected_classification, content_fingerprint,
+                            analyzer_version, correction_version,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, 'SAFE', ?, ?, ?,
+                                  CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        ON CONFLICT(user_id, email_id) DO UPDATE SET
+                            original_classification = excluded.original_classification,
+                            corrected_classification = 'SAFE',
+                            content_fingerprint = excluded.content_fingerprint,
+                            analyzer_version = excluded.analyzer_version,
+                            correction_version = excluded.correction_version,
+                            updated_at = CURRENT_TIMESTAMP
+                    """, (
+                        user_id,
+                        email_id,
+                        classification,
+                        fingerprint,
+                        POC4_SECURITY_CLASSIFICATION_VERSION,
+                        POC8_CORRECTION_VERSION,
+                    ))
+                    conn.execute(
+                        "DELETE FROM user_classification_folder_overrides WHERE user_id = ? AND email_id = ?",
+                        (user_id, email_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                correction_result = {
+                    "status": "CORRECTED_SAFE",
+                    "applied": True,
+                    "email_id": email_id,
+                    "classification": "Safe",
+                    "classification_version": POC4_SECURITY_CLASSIFICATION_VERSION,
+                    "message": "The combined security analysis reassessed this email as Safe.",
+                }
+            else:
+                # A newer non-Safe result invalidates any previously stored
+                # correction for this exact user/message pair.
+                conn = feedback_connection()
+                try:
+                    conn.execute(
+                        "DELETE FROM user_classification_corrections WHERE user_id = ? AND email_id = ?",
+                        (user_id, email_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                correction_result = {
+                    "status": "SECURITY_CLASSIFICATION_RETAINED",
+                    "applied": False,
+                    "classification": fresh_classification.title()
+                    if fresh_classification in {"SPAM", "PHISHING", "REVIEW"}
+                    else "Pending",
+                    "message": (
+                        "The combined analysis still identifies a security concern. "
+                        "The existing classification was retained."
+                    ),
+                }
+        except Exception as exc:
+            # Keep diagnostics free of message content, addresses, or IDs.
+            logger.warning(
+                "POC8 targeted reassessment unavailable (error_type=%s).",
+                type(exc).__name__,
+            )
+            correction_result = {
+                "status": "REASSESSMENT_FAILED",
+                "applied": False,
+                "classification": classification.title(),
+                "message": (
+                    "Feedback was saved, but reassessment was unavailable. "
+                    "The existing classification was retained."
+                ),
+            }
     try:
         conn = feedback_connection()
         try:
-            conn.execute("""
-                INSERT INTO user_classification_feedback (
-                    user_id,
-                    email_id,
-                    classification,
-                    feedback_type,
-                    comment,
-                    created_at,
-                    updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                ON CONFLICT(user_id, email_id, classification)
-                DO UPDATE SET
-                    feedback_type = excluded.feedback_type,
-                    comment = excluded.comment,
-                    updated_at = CURRENT_TIMESTAMP
-            """, (
-                user_id,
-                email_id,
-                classification,
-                feedback_type,
-                comment,
-            ))
+            _upsert_classification_feedback(
+                conn, user_id, email_id, classification, feedback_type, comment
+            )
             conn.commit()
         finally:
             conn.close()
 
         return jsonify({
             "success": True,
-            "message": "Feedback submitted successfully.",
+            "message": correction_result["message"] if correction_result else "Feedback submitted successfully.",
             "email_id": email_id,
             "classification": classification,
             "feedback_type": feedback_type,
+            "correction": correction_result,
         })
 
     except Exception:
@@ -508,6 +724,163 @@ def submit_classification_feedback():
             user_id,
         )
         return error_response("Could not save feedback. Please try again.")
+
+
+def _poc8_canonical_security_payload(email_data):
+    """Build the same available canonical fields used by the live analyzer."""
+    if not isinstance(email_data, dict):
+        email_data = {}
+    sender_name = str(
+        email_data.get("sender_name")
+        or email_data.get("display_name")
+        or email_data.get("sender")
+        or ""
+    ).strip()
+    sender_address = str(
+        email_data.get("address") or email_data.get("sender_address") or ""
+    ).strip()
+    sender = (
+        f"{sender_name} <{sender_address}>"
+        if sender_address and sender_name and sender_address not in sender_name
+        else sender_address or sender_name
+    )
+    headers = email_data.get("headers")
+    return {
+        "subject": str(email_data.get("subject") or ""),
+        "sender": sender,
+        "display_name": sender_name,
+        "receiver": str(email_data.get("receiver") or email_data.get("to") or ""),
+        "reply_to": str(email_data.get("reply_to") or email_data.get("replyTo") or ""),
+        "body": str(
+            email_data.get("bodyText")
+            or email_data.get("body")
+            or email_data.get("text")
+            or ""
+        ),
+        "html_body": str(
+            email_data.get("bodyHtml") or email_data.get("html_body") or ""
+        ),
+        "headers": headers if isinstance(headers, dict) else {},
+    }
+
+
+def _poc8_content_fingerprint(payload):
+    fields = {
+        key: payload.get(key, "")
+        for key in (
+            "subject", "sender", "display_name", "receiver", "reply_to",
+            "body", "html_body", "headers",
+        )
+    }
+    encoded = json.dumps(
+        fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+@app.route("/api/feedback/corrections", methods=["GET"])
+def get_validated_feedback_corrections():
+    user_id = authenticated_mail_user()
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+
+    try:
+        conn = feedback_connection()
+        try:
+            rows = conn.execute("""
+                SELECT email_id, content_fingerprint, analyzer_version,
+                       correction_version
+                FROM user_classification_corrections
+                WHERE user_id = ? AND corrected_classification = 'SAFE'
+            """, (user_id,)).fetchall()
+            folder_rows = conn.execute("""
+                SELECT email_id, original_classification, content_fingerprint,
+                       override_version
+                FROM user_classification_folder_overrides
+                WHERE user_id = ? AND folder_override = 'INBOX'
+            """, (user_id,)).fetchall()
+        finally:
+            conn.close()
+
+        eligible = [
+            row for row in rows
+            if row["analyzer_version"] == POC4_SECURITY_CLASSIFICATION_VERSION
+            and row["correction_version"] == POC8_CORRECTION_VERSION
+        ]
+        eligible_folder_overrides = [
+            row for row in folder_rows
+            if row["override_version"] == POC8_FOLDER_OVERRIDE_VERSION
+            and row["original_classification"] == "PHISHING"
+        ]
+        cached_email_ids = list(dict.fromkeys(
+            [row["email_id"] for row in eligible]
+            + [row["email_id"] for row in eligible_folder_overrides]
+        ))
+        cached_bodies = _load_email_body_cache(
+            user_id, cached_email_ids
+        )
+        missing_validation_bodies = [
+            email_id for email_id in cached_email_ids
+            if email_id not in cached_bodies
+        ]
+        body_continuation_progress = None
+        if missing_validation_bodies:
+            # Reuse the account-scoped, paced body continuation coordinator.
+            # Never perform one-off Gmail retrievals while serving this list.
+            try:
+                body_continuation_progress = ensure_gmail_body_fetch_for_user(user_id)
+            except Exception as exc:
+                logger.warning(
+                    "Could not resume account-scoped body continuation for saved POC8 validation (failure=%s).",
+                    type(exc).__name__,
+                )
+
+        corrections = []
+        for row in eligible:
+            email_data = cached_bodies.get(row["email_id"])
+            if not email_data:
+                continue
+            payload = _poc8_canonical_security_payload(email_data)
+            if _poc8_content_fingerprint(payload) != row["content_fingerprint"]:
+                continue
+            corrections.append({
+                "email_id": row["email_id"],
+                "classification": "Safe",
+                "classification_version": row["analyzer_version"],
+            })
+        folder_overrides = []
+        for row in eligible_folder_overrides:
+            email_data = cached_bodies.get(row["email_id"])
+            if not email_data:
+                continue
+            payload = _poc8_canonical_security_payload(email_data)
+            if _poc8_content_fingerprint(payload) != row["content_fingerprint"]:
+                continue
+            folder_overrides.append({
+                "email_id": row["email_id"],
+                "folder_override": "INBOX",
+                "original_classification": "Phishing",
+            })
+        return jsonify({
+            "success": True,
+            "corrections": corrections,
+            "folder_overrides": folder_overrides,
+            "validation_pending": bool(
+                missing_validation_bodies
+                and body_continuation_progress
+                and int(body_continuation_progress.get("missing_body_count", 0)) > 0
+            ),
+            "validation_unavailable": bool(
+                missing_validation_bodies
+                and (
+                    not body_continuation_progress
+                    or int(body_continuation_progress.get("missing_body_count", 0)) <= 0
+                )
+            ),
+        })
+    except Exception:
+        logger.exception("Could not load validated POC8 corrections for the signed-in user.")
+        return error_response("Could not load saved corrections right now.", 503)
 
 # COMPOSE EMAIL AND PERSISTENT DRAFTS
 # ---------------------------------------------------------
@@ -940,10 +1313,47 @@ def get_poc1_emails():
     try:
         logger.info("POC1: Fetching inbox for authenticated Gmail user.")
 
-        live_emails = fetch_read_unread_emails_for_user(user_id)
+        since_version_value = request.args.get("since_version")
+        since_version = None
+        if since_version_value is not None:
+            try:
+                since_version = max(0, int(since_version_value))
+            except (TypeError, ValueError):
+                return error_response("Invalid inbox metadata cursor.", 400)
+
+        live_emails = fetch_read_unread_emails_for_user(
+            user_id,
+            start_background=since_version is None,
+        )
 
         if not isinstance(live_emails, list):
             raise RuntimeError("Gmail retrieval returned an invalid email list.")
+
+        progress = get_gmail_metadata_progress_for_user(user_id)
+        try:
+            body_progress = ensure_gmail_body_fetch_for_user(user_id)
+        except Exception:
+            logger.warning("Could not ensure account-scoped Gmail body continuation.")
+            body_progress = get_gmail_body_fetch_progress_for_user(user_id)
+        incremental_reset_required = False
+        if since_version is not None:
+            updates, current_version, incremental_reset_required = (
+                get_gmail_metadata_updates_for_user(user_id, since_version)
+            )
+            progress["version"] = current_version
+            if not incremental_reset_required:
+                live_emails = updates
+            else:
+                live_emails = get_cached_gmail_inbox_for_user(user_id)
+            if progress.get("status") == "checking" and not progress.get("background_active"):
+                # Recover after a process restart while the browser is polling.
+                _start_gmail_background_refresh(user_id)
+                progress = get_gmail_metadata_progress_for_user(user_id)
+        else:
+            # The initial fetch may have started a background worker before
+            # this response is serialized. Return the newest cache snapshot.
+            progress = get_gmail_metadata_progress_for_user(user_id)
+            live_emails = get_cached_gmail_inbox_for_user(user_id)
 
         emails = []
 
@@ -993,6 +1403,28 @@ def get_poc1_emails():
             "source": "gmail_api_oauth",
             "count": len(emails),
             "emails": emails,
+            "total_inbox_count": progress.get("total_count"),
+            "metadata_fetched_count": progress.get("fetched_count", len(emails)),
+            "metadata_pending_count": progress.get("pending_count"),
+            "metadata_failed_count": progress.get("failed_count", 0),
+            "metadata_status": progress.get("status", "checking"),
+            "metadata_failure_code": progress.get("failure_code"),
+            "metadata_termination_reason": progress.get("termination_reason"),
+            "metadata_version": progress.get("version", 0),
+            "metadata_background_active": progress.get("background_active", False),
+            "metadata_reset_required": incremental_reset_required,
+            "metadata_progress": {
+                "total_count": progress.get("total_count"),
+                "fetched_count": progress.get("fetched_count", len(emails)),
+                "pending_count": progress.get("pending_count"),
+                "failed_count": progress.get("failed_count", 0),
+                "status": progress.get("status", "checking"),
+                "failure_code": progress.get("failure_code"),
+                "termination_reason": progress.get("termination_reason"),
+                "version": progress.get("version", 0),
+                "background_active": progress.get("background_active", False),
+            },
+            "body_progress": body_progress,
         })
 
     except Exception:
@@ -1001,6 +1433,32 @@ def get_poc1_emails():
             "Could not retrieve emails. Check that your Gmail account is connected.",
             503,
         )
+
+
+@app.route("/api/poc1/emails/body-progress", methods=["GET"])
+def get_poc1_email_body_progress():
+    user_id = authenticated_mail_user()
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+    try:
+        progress = ensure_gmail_body_fetch_for_user(user_id)
+        return jsonify({"success": True, "body_progress": progress})
+    except Exception:
+        logger.warning("Could not read account-scoped Gmail body progress.")
+        return error_response("Gmail body retrieval status is temporarily unavailable.", 503)
+
+
+@app.route("/api/poc1/emails/body-retry", methods=["POST"])
+def retry_poc1_email_body_fetch():
+    user_id = authenticated_mail_user()
+    if not user_id:
+        return error_response("Please sign in to SmartMail.", 401)
+    try:
+        progress = retry_gmail_body_fetch_for_user(user_id)
+        return jsonify({"success": True, "body_progress": progress})
+    except Exception:
+        logger.warning("Could not queue account-scoped Gmail body retry.")
+        return error_response("Gmail body retry could not be queued.", 503)
 
 
 @app.route("/api/poc1/emails/batch-bodies", methods=["POST"])
@@ -1029,15 +1487,27 @@ def get_poc1_email_bodies_batch():
         if len(email_ids) > 200:
             return error_response("Too many email IDs supplied. Maximum is 200.", 400)
 
-        bodies = fetch_email_bodies_for_user(user_id, email_ids)
+        cache_only = payload.get("cache_only") is True
+        bodies = (
+            _load_email_body_cache(user_id, email_ids)
+            if cache_only
+            else fetch_email_bodies_for_user(user_id, email_ids)
+        )
 
         if not isinstance(bodies, dict):
             raise RuntimeError("Gmail batch body retrieval returned invalid data.")
+        body_progress = ensure_gmail_body_fetch_for_user(user_id)
 
         return jsonify({
             "success": True,
             "count": len(bodies),
             "requested_count": len(email_ids),
+            "pending_count": max(0, len(set(email_ids) - set(bodies))),
+            "retry_after_seconds": (
+                get_gmail_quota_retry_after_seconds_for_user(user_id)
+                or (5 if len(bodies) < len(email_ids) else 0)
+            ),
+            "body_progress": body_progress,
             "bodies": bodies,
         })
 
@@ -1390,11 +1860,72 @@ def _poc4_snapshot_key(emails):
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def _build_poc4_emails(user_id, safe_email_inputs, reusable_cache=None):
+def _poc4_cached_body_text(email_data):
+    if not isinstance(email_data, dict):
+        return ""
+
+    full_body = ""
+    for key in ("bodyText", "body", "body_text", "text", "plainText"):
+        value = email_data.get(key)
+        if isinstance(value, str) and value.strip():
+            full_body = value.strip()
+            break
+
+    if not full_body:
+        body_html = str(email_data.get("bodyHtml") or email_data.get("html_body") or "")
+        if body_html.strip():
+            visible = re.sub(
+                r"(?is)<(script|style)\b[^>]*>.*?</\1>", " ", body_html
+            )
+            visible = re.sub(r"<[^>]+>", " ", visible)
+            full_body = re.sub(r"\s+", " ", html.unescape(visible)).strip()
+
+    if re.fullmatch(
+        r"(?:open email to view (?:its|the) message preview|preview unavailable)\.?",
+        full_body,
+        re.IGNORECASE,
+    ):
+        return ""
+    return full_body
+
+
+def _hydrate_poc4_safe_inputs_from_body_cache(user_id, safe_email_inputs):
+    """Replace client body/preview with this account's cached full body only."""
+    body_records = _load_email_body_cache(
+        str(user_id), [item["id"] for item in safe_email_inputs]
+    )
+    hydrated = []
+    deferred_body_count = 0
+    for item in safe_email_inputs:
+        full_body = _poc4_cached_body_text(body_records.get(item["id"]))
+        if not full_body:
+            deferred_body_count += 1
+        hydrated.append({**item, "body": full_body})
+    return hydrated, deferred_body_count
+
+
+def _build_poc4_emails(
+    user_id,
+    safe_email_inputs,
+    reusable_cache=None,
+    *,
+    eligibility=None,
+    body_cache_prepared=False,
+):
     if not poc4_hybrid_loaded:
         raise RuntimeError("Email categorization model could not be loaded.")
 
-    safe_emails, summary = _select_safe_poc4_inputs(safe_email_inputs)
+    if body_cache_prepared:
+        safe_emails = list(safe_email_inputs)
+        summary = dict(eligibility or {})
+    else:
+        safe_emails, summary = _select_safe_poc4_inputs(safe_email_inputs)
+        safe_emails, deferred_body_count = _hydrate_poc4_safe_inputs_from_body_cache(
+            user_id, safe_emails
+        )
+        summary["deferred_body_count"] = deferred_body_count
+        summary["deferred_count"] = summary.get("deferred_count", 0) + deferred_body_count
+
     previous = {
         str(item.get("id")): item
         for item in (reusable_cache or {}).get("emails", [])
@@ -1412,6 +1943,11 @@ def _build_poc4_emails(user_id, safe_email_inputs, reusable_cache=None):
         email_id = item["id"]
         fingerprint = _poc4_input_fingerprint(item)
         source_fingerprints[email_id] = fingerprint
+        classification_body = str(item.get("body") or "").strip()
+        if not classification_body:
+            missing_content_count += 1
+            continue
+
         reusable = previous.get(email_id)
         if (
             reusable is not None
@@ -1439,10 +1975,6 @@ def _build_poc4_emails(user_id, safe_email_inputs, reusable_cache=None):
 
         subject = item["subject"]
         preview = item["preview"]
-        full_body = item["body"]
-        classification_body = full_body or preview
-        if not classification_body.strip() and not subject.strip():
-            missing_content_count += 1
 
         email_data = {
             "id": email_id,
@@ -1481,6 +2013,8 @@ def _build_poc4_emails(user_id, safe_email_inputs, reusable_cache=None):
         "unassigned_count": unassigned_count,
         "failed_count": failed_count,
         "missing_content_count": missing_content_count,
+        "deferred_body_count": summary.get("deferred_body_count", 0),
+        "deferred_count": summary.get("deferred_count", 0),
     })
     return emails, summary, source_fingerprints
 
@@ -1512,8 +2046,21 @@ def categorize_one_email():
                 **eligibility,
             }), 200
 
-        item = selected[0]
-        body = item["body"] or item["preview"]
+        item, deferred_body_count = _hydrate_poc4_safe_inputs_from_body_cache(
+            user_id, selected
+        )
+        if deferred_body_count:
+            return jsonify({
+                "success": True,
+                "poc": 4,
+                "status": "deferred",
+                "reason": "full_body_not_available_in_account_cache",
+                "deferred_body_count": deferred_body_count,
+                **eligibility,
+            }), 200
+
+        item = item[0]
+        body = item["body"]
         result = categorize_with_bundle(item["subject"], body)
         return jsonify({
             "success": True,
@@ -1535,10 +2082,14 @@ def categorize_one_email():
 # POC 4 - CATEGORIZE ONLY CURRENTLY SAFE-CLASSIFIED EMAILS
 # ---------------------------------------------------------
 
-def _refresh_poc4_cache(user_id, safe_email_inputs, snapshot_key):
+def _refresh_poc4_cache(
+    user_id, safe_email_inputs, snapshot_key, content_snapshot_key=None, eligibility=None
+):
     user_id = str(user_id)
     current_inputs = safe_email_inputs
     current_key = snapshot_key
+    current_content_key = content_snapshot_key or snapshot_key
+    current_eligibility = dict(eligibility or {})
 
     while True:
         try:
@@ -1548,11 +2099,14 @@ def _refresh_poc4_cache(user_id, safe_email_inputs, snapshot_key):
                 user_id,
                 current_inputs,
                 reusable_cache=reusable_cache,
+                eligibility=current_eligibility,
+                body_cache_prepared=True,
             )
             cached = {
                 "emails": emails,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
                 "snapshot_key": current_key,
+                "content_snapshot_key": current_content_key,
                 "summary": summary,
                 "source_fingerprints": source_fingerprints,
             }
@@ -1575,8 +2129,8 @@ def _refresh_poc4_cache(user_id, safe_email_inputs, snapshot_key):
         with _POC4_CACHE_LOCK:
             pending = _POC4_PENDING_SNAPSHOTS.pop(user_id, None)
             if pending is not None:
-                current_inputs, current_key = pending
-                _POC4_ACTIVE_SNAPSHOT_KEYS[user_id] = current_key
+                current_inputs, current_key, current_content_key, current_eligibility = pending
+                _POC4_ACTIVE_SNAPSHOT_KEYS[user_id] = (current_key, current_content_key)
                 _POC4_REFRESH_ERRORS.pop(user_id, None)
                 continue
 
@@ -1585,26 +2139,34 @@ def _refresh_poc4_cache(user_id, safe_email_inputs, snapshot_key):
             return
 
 
-def _start_poc4_background_refresh(user_id, safe_email_inputs, snapshot_key):
+def _start_poc4_background_refresh(
+    user_id, safe_email_inputs, snapshot_key, content_snapshot_key, eligibility
+):
     user_id = str(user_id)
+    active_key = (snapshot_key, content_snapshot_key)
 
     with _POC4_CACHE_LOCK:
         if user_id in _POC4_REFRESHING:
-            if _POC4_ACTIVE_SNAPSHOT_KEYS.get(user_id) != snapshot_key:
+            if _POC4_ACTIVE_SNAPSHOT_KEYS.get(user_id) != active_key:
                 _POC4_PENDING_SNAPSHOTS[user_id] = (
                     safe_email_inputs,
                     snapshot_key,
+                    content_snapshot_key,
+                    eligibility,
                 )
             return
 
         _POC4_REFRESHING.add(user_id)
-        _POC4_ACTIVE_SNAPSHOT_KEYS[user_id] = snapshot_key
+        _POC4_ACTIVE_SNAPSHOT_KEYS[user_id] = active_key
         _POC4_REFRESH_ERRORS.pop(user_id, None)
 
     try:
         thread = threading.Thread(
             target=_refresh_poc4_cache,
-            args=(user_id, safe_email_inputs, snapshot_key),
+            args=(
+                user_id, safe_email_inputs, snapshot_key,
+                content_snapshot_key, eligibility,
+            ),
             daemon=True,
         )
         thread.start()
@@ -1710,6 +2272,12 @@ def categorize_gmail_inbox():
     try:
         safe_emails, eligibility = _select_safe_poc4_inputs(payload["emails"])
         snapshot_key = _poc4_snapshot_key(safe_emails)
+        hydrated_safe_emails, deferred_body_count = _hydrate_poc4_safe_inputs_from_body_cache(
+            user_id, safe_emails
+        )
+        eligibility["deferred_body_count"] = deferred_body_count
+        eligibility["deferred_count"] += deferred_body_count
+        content_snapshot_key = _poc4_snapshot_key(hydrated_safe_emails)
     except ValueError as exc:
         return error_response(str(exc), 400)
 
@@ -1723,10 +2291,14 @@ def categorize_gmail_inbox():
         and not refreshing
         and cached is not None
         and cached.get("snapshot_key") == snapshot_key
+        and cached.get("content_snapshot_key") == content_snapshot_key
     ):
         return jsonify(_poc4_cache_response(cached, True))
 
-    _start_poc4_background_refresh(str(user_id), safe_emails, snapshot_key)
+    _start_poc4_background_refresh(
+        str(user_id), hydrated_safe_emails, snapshot_key,
+        content_snapshot_key, eligibility,
+    )
 
     return jsonify({
         "success": True,

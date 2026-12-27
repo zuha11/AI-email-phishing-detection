@@ -9,7 +9,7 @@ import threading
 import time
 
 from datetime import datetime, timezone
-from email.utils import parseaddr
+from email.utils import parseaddr, parsedate_to_datetime
 from email.message import EmailMessage
 from html import unescape
 
@@ -26,6 +26,7 @@ import httplib2
 from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
+from body_fetch_continuation import BodyFetchCoordinator, BodyJobStore, FetchOutcome
 
 
 # ============================================================
@@ -73,33 +74,380 @@ DEFAULT_FRONTEND_URL = os.getenv(
 
 GMAIL_INBOX_CACHE_TTL_SECONDS = 60 * 60
 GMAIL_QUOTA_COOLDOWN_SECONDS = 300
+GMAIL_HTTP_TIMEOUT_SECONDS = 20
 
 # Fetch only a small number of new metadata records per refresh.
 GMAIL_METADATA_FETCH_LIMIT = 25
+GMAIL_BACKGROUND_BATCHES_PER_WORKER = 4
+GMAIL_METADATA_MAX_RETRIES = 1
+GMAIL_BACKGROUND_CONTINUE_DELAY_SECONDS = 0.75
+GMAIL_METADATA_EVENT_LIMIT = 128
+GMAIL_BACKGROUND_MAX_RETRY_RESUMES = 3
+GMAIL_METADATA_JOB_RETRY_LIMIT = 1
+GMAIL_API_BATCH_PACING_SECONDS = 1.0
 
 # Keep the frontend batch limit compatible with the existing API.
 GMAIL_BODY_BATCH_MAX = 200
+GMAIL_BODY_REQUEST_BATCH_SIZE = 5
 
 _GMAIL_FETCH_LOCKS = {}
 _GMAIL_FETCH_LOCKS_GUARD = threading.Lock()
 _GMAIL_QUOTA_COOLDOWNS = {}
+_GMAIL_LIST_RETRY_ATTEMPTS = {}
 _GMAIL_REFRESH_IN_PROGRESS = set()
+_GMAIL_METADATA_PROGRESS = {}
+_GMAIL_METADATA_JOBS = {}
+_GMAIL_METADATA_EVENTS = {}
+_GMAIL_METADATA_VERSIONS = {}
+_GMAIL_LAST_BATCH_REQUEST_AT = {}
+_GMAIL_BODY_JOB_STORE = None
+_GMAIL_BODY_JOB_COORDINATOR = None
+_GMAIL_BODY_JOB_GUARD = threading.Lock()
+_GMAIL_BODY_FAILURE_CODES = {}
+_GMAIL_BODY_RETRY_AFTER = {}
+
+
+def _record_gmail_metadata_event(user_id, message_ids):
+    message_ids = tuple(dict.fromkeys(str(value) for value in message_ids if value))
+    if not message_ids:
+        return _GMAIL_METADATA_VERSIONS.get(str(user_id), 0)
+
+    user_id = str(user_id)
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        version = _GMAIL_METADATA_VERSIONS.get(user_id, 0) + 1
+        _GMAIL_METADATA_VERSIONS[user_id] = version
+        events = _GMAIL_METADATA_EVENTS.setdefault(user_id, [])
+        events.append((version, message_ids))
+        if len(events) > GMAIL_METADATA_EVENT_LIMIT:
+            del events[:-GMAIL_METADATA_EVENT_LIMIT]
+        return version
+
+
+def _set_gmail_metadata_progress(
+    user_id,
+    *,
+    total_count,
+    fetched_count,
+    failed_count=0,
+    status="partial",
+    failure_code=None,
+    termination_reason=None,
+):
+    user_id = str(user_id)
+    total_count = None if total_count is None else max(0, int(total_count or 0))
+    fetched_count = max(0, int(fetched_count or 0))
+    if total_count is not None:
+        fetched_count = min(total_count, fetched_count)
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        _GMAIL_METADATA_PROGRESS[user_id] = {
+            "total_count": total_count,
+            "fetched_count": fetched_count,
+            "pending_count": (
+                max(0, total_count - fetched_count)
+                if total_count is not None else None
+            ),
+            "failed_count": max(0, int(failed_count or 0)),
+            "status": status,
+            "failure_code": failure_code,
+            "termination_reason": termination_reason,
+            "version": _GMAIL_METADATA_VERSIONS.get(user_id, 0),
+            "background_active": user_id in _GMAIL_REFRESH_IN_PROGRESS,
+        }
+
+
+def get_gmail_metadata_progress_for_user(user_id):
+    user_id = str(user_id)
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        progress = dict(_GMAIL_METADATA_PROGRESS.get(user_id, {}))
+        active = user_id in _GMAIL_REFRESH_IN_PROGRESS
+        version = _GMAIL_METADATA_VERSIONS.get(user_id, 0)
+
+    if not progress:
+        cached_count = len(_load_inbox_cache(user_id))
+        return {
+            "total_count": None,
+            "fetched_count": cached_count,
+            "pending_count": None,
+            "failed_count": 0,
+            "status": "checking",
+            "version": version,
+            "background_active": active,
+        }
+
+    progress["version"] = version
+    progress["background_active"] = active
+    return progress
+
+
+def get_cached_gmail_inbox_for_user(user_id):
+    user_id = str(user_id)
+    return _cached_emails_recent_first(_load_inbox_cache(user_id))
+
+
+def get_gmail_metadata_updates_for_user(user_id, since_version):
+    user_id = str(user_id)
+    since_version = max(0, int(since_version or 0))
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        current_version = _GMAIL_METADATA_VERSIONS.get(user_id, 0)
+        events = list(_GMAIL_METADATA_EVENTS.get(user_id, []))
+        earliest_version = events[0][0] if events else current_version + 1
+        reset_required = (
+            since_version > current_version
+            or since_version < earliest_version - 1
+        )
+        message_ids = []
+        if not reset_required:
+            for version, event_ids in events:
+                if version > since_version:
+                    message_ids.extend(event_ids)
+
+    if reset_required:
+        return None, current_version, True
+
+    cached = _load_inbox_cache(user_id)
+    updates = [
+        cached[message_id]["email"]
+        for message_id in dict.fromkeys(message_ids)
+        if message_id in cached
+    ]
+    return updates, current_version, False
+
+
+def _fetch_gmail_metadata_batch(service, user_id, message_ids):
+    pending = list(dict.fromkeys(str(value) for value in message_ids if value))
+    fetched = {}
+    quota_reached = False
+    failure_code = None
+
+    for attempt in range(GMAIL_METADATA_MAX_RETRIES + 1):
+        if not pending or quota_reached:
+            break
+
+        failed_this_attempt = []
+
+        def _handle_metadata_response(request_id, response, exception):
+            nonlocal quota_reached, failure_code
+            if exception is not None:
+                failure_code = _safe_gmail_failure_code(exception)
+                logger.warning(
+                    "Gmail metadata item failed; account-scoped retry pending "
+                    "(failure_code=%s).",
+                    _safe_gmail_failure_code(exception),
+                )
+                failed_this_attempt.append(str(request_id))
+                if isinstance(exception, HttpError) and _is_gmail_quota_error(exception):
+                    quota_reached = True
+                    _set_gmail_quota_cooldown(user_id)
+                return
+            try:
+                email_data = _format_email(response)
+                fetched[str(request_id)] = email_data
+                _save_inbox_cache_item(user_id, str(request_id), email_data)
+            except Exception:
+                logger.exception("Could not process Gmail metadata response.")
+                failed_this_attempt.append(str(request_id))
+
+        batch_request = service.new_batch_http_request(
+            callback=_handle_metadata_response
+        )
+        for message_id in pending:
+            batch_request.add(
+                service.users().messages().get(
+                    userId="me",
+                    id=message_id,
+                    format="metadata",
+                    metadataHeaders=["From", "Subject", "Date"],
+                ),
+                request_id=message_id,
+            )
+
+        try:
+            _pace_gmail_api_batch(user_id)
+            batch_request.execute()
+        except Exception as exc:
+            failure_code = _safe_gmail_failure_code(exc)
+            logger.warning(
+                "Gmail metadata batch failed; account-scoped retry pending "
+                "(failure_code=%s, item_count=%s).",
+                _safe_gmail_failure_code(exc),
+                len(pending),
+            )
+            if isinstance(exc, HttpError) and _is_gmail_quota_error(exc):
+                quota_reached = True
+                _set_gmail_quota_cooldown(user_id)
+            failed_this_attempt.extend(pending)
+
+        pending = [
+            message_id
+            for message_id in dict.fromkeys(failed_this_attempt)
+            if message_id not in fetched
+        ]
+        if pending and attempt < GMAIL_METADATA_MAX_RETRIES and not quota_reached:
+            time.sleep(0.25 * (attempt + 1))
+
+    return fetched, pending, quota_reached, failure_code
+
+
+def _safe_gmail_failure_code(exc):
+    """Return a non-sensitive diagnostic category without error payloads."""
+    if isinstance(exc, HttpError):
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        if _is_gmail_quota_error(exc):
+            quota_reason = _safe_gmail_quota_reason(exc)
+            status_code = f"http_{status}" if isinstance(status, int) else "http_unknown"
+            return f"gmail_quota_{status_code}_{quota_reason}"
+        if isinstance(status, int):
+            return f"gmail_http_{status}"
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.casefold():
+        return "transport_timeout"
+    if isinstance(exc, (OSError, httplib2.HttpLib2Error)):
+        return "network_error"
+    return "transport_error"
+
+
+def _safe_gmail_quota_reason(exc):
+    """Map Google's structured quota reason to a fixed, non-sensitive label."""
+    try:
+        payload = getattr(exc, "content", b"")
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8", errors="ignore")
+        parsed = json.loads(payload) if isinstance(payload, str) else {}
+        errors = parsed.get("error", {}).get("errors", [])
+        reasons = {
+            str(item.get("reason", "")).casefold()
+            for item in errors
+            if isinstance(item, dict)
+        }
+    except (TypeError, ValueError, AttributeError):
+        reasons = set()
+
+    safe_labels = {
+        "userratelimitexceeded": "user_rate_limit",
+        "ratelimitexceeded": "rate_limit",
+        "quotaexceeded": "quota_exceeded",
+        "dailylimitexceeded": "daily_limit",
+    }
+    for reason, label in safe_labels.items():
+        if reason in reasons:
+            return label
+    return "reason_unavailable"
 
 
 def _refresh_gmail_in_background(user_id):
     user_id = str(user_id)
+    worker_failed = False
+    failure_code = None
 
     try:
         with _get_gmail_fetch_lock(user_id):
-            _fetch_read_unread_emails_for_user_locked(user_id)
-    except Exception:
-        logger.exception(
-            "Background Gmail inbox refresh failed for user %s.",
-            user_id,
+            with _GMAIL_FETCH_LOCKS_GUARD:
+                has_job = user_id in _GMAIL_METADATA_JOBS
+            if not has_job:
+                _fetch_read_unread_emails_for_user_locked(user_id)
+
+        for _ in range(GMAIL_BACKGROUND_BATCHES_PER_WORKER):
+            with _get_gmail_fetch_lock(user_id):
+                state = _continue_gmail_metadata_job_locked(user_id)
+            if not state.get("has_pending") or state.get("paused"):
+                break
+            time.sleep(0.1)
+    except Exception as exc:
+        worker_failed = True
+        failure_code = _safe_gmail_failure_code(exc)
+        logger.error(
+            "Background Gmail inbox refresh failed (failure_code=%s).",
+            failure_code,
         )
+        progress = get_gmail_metadata_progress_for_user(user_id)
+        if progress.get("total_count") is not None:
+            _set_gmail_metadata_progress(
+                user_id,
+                total_count=progress["total_count"],
+                fetched_count=progress.get("fetched_count", 0),
+                failed_count=max(
+                    progress.get("failed_count", 0),
+                    progress.get("pending_count") or 0,
+                ),
+                status="retrying",
+                failure_code=failure_code,
+                termination_reason="worker_error_retry_scheduled",
+            )
     finally:
+        schedule_delay = None
+        schedule_resume = False
+        quota_cooldown_active = _gmail_quota_cooldown_active(user_id)
         with _GMAIL_FETCH_LOCKS_GUARD:
             _GMAIL_REFRESH_IN_PROGRESS.discard(user_id)
+            progress = dict(_GMAIL_METADATA_PROGRESS.get(user_id, {}))
+            job = _GMAIL_METADATA_JOBS.get(user_id)
+            if job and progress.get("status") == "fetching":
+                progress["status"] = "partial"
+            if job and job.get("pending_ids"):
+                if quota_cooldown_active:
+                    resumes = int(job.get("quota_resume_attempts", 0))
+                    if resumes < GMAIL_BACKGROUND_MAX_RETRY_RESUMES:
+                        job["quota_resume_attempts"] = resumes + 1
+                        progress["status"] = "retrying"
+                        progress["failure_code"] = (
+                            progress.get("failure_code") or "gmail_quota_cooldown"
+                        )
+                        progress["termination_reason"] = "quota_cooldown_retry_scheduled"
+                        schedule_delay = GMAIL_QUOTA_COOLDOWN_SECONDS + 1
+                        schedule_resume = True
+                    else:
+                        progress["status"] = "failed"
+                        progress["termination_reason"] = "quota_retry_limit_reached"
+                elif worker_failed:
+                    retries = int(job.get("worker_retry_attempts", 0))
+                    if retries < GMAIL_BACKGROUND_MAX_RETRY_RESUMES:
+                        job["worker_retry_attempts"] = retries + 1
+                        schedule_delay = min(2 ** (retries + 1), 8)
+                        schedule_resume = True
+                    else:
+                        progress["status"] = "failed"
+                        progress["termination_reason"] = "worker_retry_limit_reached"
+                else:
+                    schedule_delay = GMAIL_BACKGROUND_CONTINUE_DELAY_SECONDS
+                    schedule_resume = True
+            elif (
+                not job
+                and progress.get("status") == "paused"
+                and progress.get("total_count") is None
+                and quota_cooldown_active
+            ):
+                retries = int(_GMAIL_LIST_RETRY_ATTEMPTS.get(user_id, 0))
+                if retries < GMAIL_BACKGROUND_MAX_RETRY_RESUMES:
+                    _GMAIL_LIST_RETRY_ATTEMPTS[user_id] = retries + 1
+                    progress["status"] = "retrying"
+                    progress["failure_code"] = (
+                        progress.get("failure_code") or "gmail_quota_cooldown"
+                    )
+                    progress["termination_reason"] = "quota_list_retry_scheduled"
+                    schedule_delay = GMAIL_QUOTA_COOLDOWN_SECONDS + 1
+                    schedule_resume = True
+                else:
+                    progress["status"] = "failed"
+                    progress["termination_reason"] = "quota_list_retry_limit_reached"
+            if progress.get("status") == "complete":
+                _GMAIL_LIST_RETRY_ATTEMPTS.pop(user_id, None)
+            if progress:
+                progress["background_active"] = False
+                _GMAIL_METADATA_PROGRESS[user_id] = progress
+
+        if schedule_resume and schedule_delay is not None:
+            timer = threading.Timer(
+                schedule_delay,
+                _start_gmail_background_refresh,
+                args=(user_id,),
+            )
+            timer.daemon = True
+            timer.start()
+        elif get_gmail_metadata_progress_for_user(user_id).get("status") == "complete":
+            # Metadata completion is the durable handoff point for body retrieval.
+            try:
+                ensure_gmail_body_fetch_for_user(user_id)
+            except Exception:
+                logger.warning("Could not schedule body continuation after metadata completion.")
 
 
 def _start_gmail_background_refresh(user_id):
@@ -109,6 +457,10 @@ def _start_gmail_background_refresh(user_id):
         if user_id in _GMAIL_REFRESH_IN_PROGRESS:
             return
         _GMAIL_REFRESH_IN_PROGRESS.add(user_id)
+        progress = _GMAIL_METADATA_PROGRESS.get(user_id)
+        if progress and isinstance(progress.get("pending_count"), int) and progress["pending_count"] > 0:
+            progress["status"] = "fetching"
+            progress["background_active"] = True
 
     worker = threading.Thread(
         target=_refresh_gmail_in_background,
@@ -140,11 +492,63 @@ def _get_gmail_fetch_lock(user_id):
         return _GMAIL_FETCH_LOCKS[user_id]
 
 
-def _set_gmail_quota_cooldown(user_id):
+def _set_gmail_quota_cooldown(user_id, retry_after_seconds=None):
+    delay = max(
+        GMAIL_QUOTA_COOLDOWN_SECONDS,
+        max(0, int(retry_after_seconds or 0)),
+    )
     with _GMAIL_FETCH_LOCKS_GUARD:
         _GMAIL_QUOTA_COOLDOWNS[str(user_id)] = (
-            time.monotonic() + GMAIL_QUOTA_COOLDOWN_SECONDS
+            time.monotonic() + delay
         )
+
+
+def _gmail_retry_after_seconds(exc):
+    response = getattr(exc, "resp", None)
+    if response is None or not hasattr(response, "get"):
+        return 0
+    value = response.get("retry-after") or response.get("Retry-After")
+    if value is None:
+        return 0
+    try:
+        return max(0, int(float(value)))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(str(value))
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, int((retry_at - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+
+def _pace_gmail_api_batch(user_id):
+    """Pace per-user Gmail retrieval batches below the observed quota burst."""
+    user_id = str(user_id)
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        last_request_at = _GMAIL_LAST_BATCH_REQUEST_AT.get(user_id)
+        wait_seconds = 0.0
+        if last_request_at is not None:
+            wait_seconds = max(
+                0.0,
+                GMAIL_API_BATCH_PACING_SECONDS - (time.monotonic() - last_request_at),
+            )
+    if wait_seconds > 0:
+        time.sleep(wait_seconds)
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        _GMAIL_LAST_BATCH_REQUEST_AT[user_id] = time.monotonic()
+
+
+def get_gmail_quota_retry_after_seconds_for_user(user_id):
+    """Return a bounded retry delay without exposing quota or token details."""
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        expiry = _GMAIL_QUOTA_COOLDOWNS.get(str(user_id))
+        if expiry is None:
+            return 0
+        remaining = max(0, int(expiry - time.monotonic() + 0.999))
+        if remaining == 0:
+            _GMAIL_QUOTA_COOLDOWNS.pop(str(user_id), None)
+        return remaining
 
 
 def _gmail_quota_cooldown_active(user_id):
@@ -246,6 +650,8 @@ def init_gmail_oauth_db():
         """)
 
         connection.commit()
+
+    _ensure_gmail_body_job_coordinator()
 
 
 # ============================================================
@@ -577,6 +983,18 @@ def _is_gmail_quota_error(exc):
     ))
 
 
+def _classify_gmail_body_failure(exc):
+    status_code = getattr(getattr(exc, "resp", None), "status", None)
+    retry_after = _gmail_retry_after_seconds(exc)
+    if isinstance(exc, HttpError) and _is_gmail_quota_error(exc):
+        return "gmail_quota", retry_after, False, True
+    if status_code in (401, 403):
+        return "gmail_authorization_required", retry_after, True, False
+    if status_code in (408, 429) or (isinstance(status_code, int) and status_code >= 500):
+        return "gmail_transient_failure", retry_after, False, False
+    return "gmail_body_unavailable", retry_after, False, False
+
+
 def _cached_emails_recent_first(cached):
     items = list(cached.values())
 
@@ -705,6 +1123,22 @@ def _frontend_redirect(message):
 # GMAIL SERVICE AND STATUS
 # ============================================================
 
+def _build_gmail_authorized_http(credentials):
+    """Create a verified Gmail transport using the configured local CA bundle."""
+    ca_bundle = (
+        os.getenv("REQUESTS_CA_BUNDLE", "").strip()
+        or os.getenv("SSL_CERT_FILE", "").strip()
+    )
+    if ca_bundle and not os.path.isfile(ca_bundle):
+        raise RuntimeError("Configured HTTPS CA bundle is unavailable.")
+
+    gmail_http = httplib2.Http(
+        ca_certs=ca_bundle or None,
+        timeout=GMAIL_HTTP_TIMEOUT_SECONDS,
+    )
+    return AuthorizedHttp(credentials, http=gmail_http)
+
+
 def get_gmail_service(user_id):
     credentials = _load_credentials(user_id)
 
@@ -712,10 +1146,11 @@ def get_gmail_service(user_id):
         return None
 
     try:
+        authorized_http = _build_gmail_authorized_http(credentials)
         return build(
             "gmail",
             "v1",
-            credentials=credentials,
+            http=authorized_http,
             cache_discovery=False,
         )
     except Exception:
@@ -941,6 +1376,140 @@ def _format_email(message, include_body=False):
 # INTERNAL INBOX FETCH
 # ============================================================
 
+def _continue_gmail_metadata_job_locked(user_id):
+    """Fetch one bounded metadata page from the account's in-memory job."""
+    user_id = str(user_id)
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        job = _GMAIL_METADATA_JOBS.get(user_id)
+        if not job or not job.get("pending_ids"):
+            progress = dict(_GMAIL_METADATA_PROGRESS.get(user_id, {}))
+            return {
+                "has_pending": False,
+                "paused": progress.get("status") == "paused",
+            }
+        batch_ids = job["pending_ids"][:GMAIL_METADATA_FETCH_LIMIT]
+        job["pending_ids"] = job["pending_ids"][GMAIL_METADATA_FETCH_LIMIT:]
+
+    if _gmail_quota_cooldown_active(user_id):
+        with _GMAIL_FETCH_LOCKS_GUARD:
+            job = _GMAIL_METADATA_JOBS.get(user_id)
+            if job:
+                job["pending_ids"] = batch_ids + job.get("pending_ids", [])
+                progress_values = (
+                    job["total_count"],
+                    job["fetched_count"],
+                    len(job.get("failed_ids", set())),
+                )
+            else:
+                progress_values = None
+        if progress_values:
+            _set_gmail_metadata_progress(
+                user_id,
+                total_count=progress_values[0],
+                fetched_count=progress_values[1],
+                failed_count=progress_values[2],
+                status="paused",
+            )
+        return {"has_pending": True, "paused": True}
+
+    service = get_gmail_service(user_id)
+    if not service:
+        with _GMAIL_FETCH_LOCKS_GUARD:
+            job = _GMAIL_METADATA_JOBS.get(user_id)
+            if job:
+                job["failed_ids"].update(batch_ids)
+                remaining = bool(job.get("pending_ids"))
+                progress_values = (
+                    job["total_count"],
+                    job["fetched_count"],
+                    len(job["failed_ids"]),
+                )
+                if not remaining:
+                    _GMAIL_METADATA_JOBS.pop(user_id, None)
+            else:
+                remaining = False
+                progress_values = None
+        if progress_values:
+            _set_gmail_metadata_progress(
+                user_id,
+                total_count=progress_values[0],
+                fetched_count=progress_values[1],
+                failed_count=progress_values[2],
+                status="fetching" if remaining else "failed",
+            )
+        return {"has_pending": remaining, "paused": False}
+
+    fetched, failed_ids, quota_reached, failure_code = _fetch_gmail_metadata_batch(
+        service,
+        user_id,
+        batch_ids,
+    )
+    cache = _load_inbox_cache(user_id)
+
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        job = _GMAIL_METADATA_JOBS.get(user_id)
+        if not job:
+            return {"has_pending": False, "paused": quota_reached}
+
+        job["failed_ids"].update(failed_ids)
+        job["failed_ids"].difference_update(fetched.keys())
+        retry_counts = job.setdefault("retry_counts", {})
+        retry_ids = []
+        for message_id in failed_ids:
+            attempts = int(retry_counts.get(message_id, 0))
+            if attempts < GMAIL_METADATA_JOB_RETRY_LIMIT:
+                retry_counts[message_id] = attempts + 1
+                retry_ids.append(message_id)
+        if retry_ids:
+            already_pending = set(job.get("pending_ids", []))
+            job["pending_ids"].extend(
+                message_id for message_id in retry_ids
+                if message_id not in already_pending
+            )
+            job["failed_ids"].difference_update(retry_ids)
+        job["fetched_count"] = sum(
+            1 for message_id in job["inbox_ids"] if message_id in cache
+        )
+        pending = bool(job.get("pending_ids"))
+        missing = job["fetched_count"] < job["total_count"]
+
+        if quota_reached:
+            status = "paused"
+            failure_code = failure_code or "gmail_quota"
+            termination_reason = "quota_cooldown_retry_scheduled"
+        elif not missing:
+            status = "complete"
+            failure_code = None
+            termination_reason = None
+        elif pending:
+            status = "fetching"
+            failure_code = "metadata_item_retry" if failed_ids else None
+            termination_reason = None
+        else:
+            status = "failed"
+            failure_code = "metadata_items_unavailable"
+            termination_reason = "metadata_retry_limit_reached"
+
+        progress_values = (
+            job["total_count"],
+            job["fetched_count"],
+            len(job["failed_ids"]),
+        )
+        if not pending:
+            _GMAIL_METADATA_JOBS.pop(user_id, None)
+
+    _record_gmail_metadata_event(user_id, fetched.keys())
+    _set_gmail_metadata_progress(
+        user_id,
+        total_count=progress_values[0],
+        fetched_count=progress_values[1],
+        failed_count=progress_values[2],
+        status=status,
+        failure_code=failure_code,
+        termination_reason=termination_reason,
+    )
+    return {"has_pending": pending, "paused": quota_reached}
+
 def _fetch_read_unread_emails_for_user_locked(user_id):
     user_id = str(user_id)
     cached = _load_inbox_cache(user_id)
@@ -950,12 +1519,24 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
             "Gmail cooldown active for user %s. Returning cached inbox.",
             user_id,
         )
+        _set_gmail_metadata_progress(
+            user_id,
+            total_count=None,
+            fetched_count=len(cached),
+            status="paused",
+        )
         return _cached_emails_recent_first(cached)
 
     service = get_gmail_service(user_id)
 
     if not service:
         if cached:
+            _set_gmail_metadata_progress(
+                user_id,
+                total_count=None,
+                fetched_count=len(cached),
+                status="unavailable",
+            )
             return _cached_emails_recent_first(cached)
 
         raise RuntimeError(
@@ -968,12 +1549,13 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
 
     try:
         while True:
+            _pace_gmail_api_batch(user_id)
             response = service.users().messages().list(
                 userId="me",
                 labelIds=["INBOX"],
                 maxResults=500,
                 pageToken=page_token,
-            ).execute()
+            ).execute(num_retries=GMAIL_METADATA_MAX_RETRIES)
 
             inbox_ids.extend(
                 item["id"]
@@ -989,6 +1571,18 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
     except HttpError as exc:
         if _is_gmail_quota_error(exc):
             _set_gmail_quota_cooldown(user_id)
+            logger.warning(
+                "Gmail inbox listing paused (failure_code=%s).",
+                _safe_gmail_failure_code(exc),
+            )
+            _set_gmail_metadata_progress(
+                user_id,
+                total_count=None,
+                fetched_count=len(cached),
+                status="paused",
+                failure_code=_safe_gmail_failure_code(exc),
+                termination_reason="quota_cooldown_retry_scheduled",
+            )
             return _cached_emails_recent_first(cached)
 
         if cached:
@@ -999,6 +1593,7 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
 
         raise
 
+    inbox_ids = list(dict.fromkeys(str(value) for value in inbox_ids if value))
     _delete_old_inbox_cache_items(user_id, inbox_ids)
 
     now = datetime.now(timezone.utc)
@@ -1032,44 +1627,12 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
         len(ids_to_fetch),
     )
 
-    for message_id in ids_to_fetch:
-        try:
-            message = service.users().messages().get(
-                userId="me",
-                id=message_id,
-                format="metadata",
-                metadataHeaders=["From", "Subject", "Date"],
-            ).execute()
-
-            email_data = _format_email(message)
-
-            emails_by_id[message_id] = email_data
-            _save_inbox_cache_item(
-                user_id,
-                message_id,
-                email_data,
-            )
-
-        except HttpError as exc:
-            if _is_gmail_quota_error(exc):
-                logger.warning(
-                    "Gmail quota reached for user %s. "
-                    "Stopping metadata retrieval.",
-                    user_id,
-                )
-                _set_gmail_quota_cooldown(user_id)
-                break
-
-            logger.exception(
-                "Metadata fetch failed for message %s.",
-                message_id,
-            )
-
-        except Exception:
-            logger.exception(
-                "Unexpected metadata error for message %s.",
-                message_id,
-            )
+    fetched, failed_ids, quota_reached, failure_code = _fetch_gmail_metadata_batch(
+        service,
+        user_id,
+        ids_to_fetch,
+    )
+    emails_by_id.update(fetched)
 
     # Include all older cached records even when they were not refreshed.
     for message_id in inbox_ids:
@@ -1083,6 +1646,46 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
         for message_id in inbox_ids
         if str(message_id) in emails_by_id
     ]
+
+    remaining_ids = list(dict.fromkeys(
+        [
+            str(message_id)
+            for message_id in stale_ids[GMAIL_METADATA_FETCH_LIMIT:]
+        ]
+        + [str(message_id) for message_id in failed_ids]
+    ))
+    fetched_count = len(ordered_emails)
+    _record_gmail_metadata_event(user_id, fetched.keys())
+
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        if remaining_ids:
+            _GMAIL_METADATA_JOBS[user_id] = {
+                "inbox_ids": [str(value) for value in inbox_ids],
+                "pending_ids": remaining_ids,
+                "total_count": len(inbox_ids),
+                "fetched_count": fetched_count,
+                "failed_ids": set(failed_ids),
+                "retry_counts": {},
+                "quota_resume_attempts": 0,
+                "worker_retry_attempts": 0,
+            }
+        else:
+            _GMAIL_METADATA_JOBS.pop(user_id, None)
+
+    status = (
+        "paused" if quota_reached
+        else "partial" if fetched_count < len(inbox_ids)
+        else "complete"
+    )
+    _set_gmail_metadata_progress(
+        user_id,
+        total_count=len(inbox_ids),
+        fetched_count=fetched_count,
+        failed_count=len(failed_ids),
+        status=status,
+        failure_code=(failure_code if failed_ids or quota_reached else None),
+        termination_reason=("quota_cooldown_retry_scheduled" if quota_reached else None),
+    )
 
     logger.info(
         "Returning %s of %s inbox messages for user %s.",
@@ -1098,7 +1701,7 @@ def _fetch_read_unread_emails_for_user_locked(user_id):
 # PUBLIC INBOX FETCH
 # ============================================================
 
-def fetch_read_unread_emails_for_user(user_id):
+def fetch_read_unread_emails_for_user(user_id, start_background=True):
     if user_id is None or str(user_id).strip() == "":
         raise ValueError("A valid application user ID is required.")
 
@@ -1108,7 +1711,7 @@ def fetch_read_unread_emails_for_user(user_id):
     cached = _load_inbox_cache(user_id)
 
     if cached:
-        if not _gmail_quota_cooldown_active(user_id):
+        if start_background and not _gmail_quota_cooldown_active(user_id):
             _start_gmail_background_refresh(user_id)
 
         return _cached_emails_recent_first(cached)
@@ -1116,7 +1719,7 @@ def fetch_read_unread_emails_for_user(user_id):
     # First-time users still need an initial synchronous Gmail fetch.
     with _get_gmail_fetch_lock(user_id):
         try:
-            return _fetch_read_unread_emails_for_user_locked(user_id)
+            initial_emails = _fetch_read_unread_emails_for_user_locked(user_id)
 
         except HttpError as exc:
             if _is_gmail_quota_error(exc):
@@ -1128,12 +1731,28 @@ def fetch_read_unread_emails_for_user(user_id):
 
             raise
 
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        has_more_metadata = bool(
+            _GMAIL_METADATA_JOBS.get(user_id, {}).get("pending_ids")
+        )
+    if start_background and has_more_metadata and not _gmail_quota_cooldown_active(user_id):
+        _start_gmail_background_refresh(user_id)
+
+    return initial_emails
+
 
 # ============================================================
 # FETCH ONE EMAIL BODY
 # ============================================================
 
 def fetch_email_content_for_user(user_id, email_id):
+    if user_id is None or str(user_id).strip() == "":
+        raise ValueError("A valid application user ID is required.")
+    with _get_gmail_fetch_lock(str(user_id).strip()):
+        return _fetch_email_content_for_user_locked(user_id, email_id)
+
+
+def _fetch_email_content_for_user_locked(user_id, email_id):
     if not user_id:
         raise ValueError("A valid application user ID is required.")
 
@@ -1160,6 +1779,7 @@ def fetch_email_content_for_user(user_id, email_id):
         raise RuntimeError("Gmail is not connected.")
 
     try:
+        _pace_gmail_api_batch(user_id)
         message = service.users().messages().get(
             userId="me",
             id=email_id,
@@ -1194,6 +1814,13 @@ def fetch_email_content_for_user(user_id, email_id):
 def fetch_email_bodies_for_user(user_id, email_ids):
     if user_id is None or str(user_id).strip() == "":
         raise ValueError("A valid application user ID is required.")
+    with _get_gmail_fetch_lock(str(user_id).strip()):
+        return _fetch_email_bodies_for_user_locked(user_id, email_ids)
+
+
+def _fetch_email_bodies_for_user_locked(user_id, email_ids):
+    if user_id is None or str(user_id).strip() == "":
+        raise ValueError("A valid application user ID is required.")
 
     user_id = str(user_id).strip()
 
@@ -1226,7 +1853,13 @@ def fetch_email_bodies_for_user(user_id, email_ids):
     if not missing_ids:
         return results
 
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        _GMAIL_BODY_FAILURE_CODES.pop(user_id, None)
+        _GMAIL_BODY_RETRY_AFTER.pop(user_id, None)
+
     if _gmail_quota_cooldown_active(user_id):
+        with _GMAIL_FETCH_LOCKS_GUARD:
+            _GMAIL_BODY_FAILURE_CODES[user_id] = "gmail_quota"
         logger.warning(
             "Body fetch cooldown for user %s. "
             "%s cached bodies returned; %s remain unavailable.",
@@ -1239,55 +1872,111 @@ def fetch_email_bodies_for_user(user_id, email_ids):
     service = get_gmail_service(user_id)
 
     if not service:
+        gmail_status = get_gmail_status(user_id)
+        if gmail_status.get("reauthorization_required") or not gmail_status.get("connected"):
+            with _GMAIL_FETCH_LOCKS_GUARD:
+                _GMAIL_BODY_FAILURE_CODES[user_id] = "gmail_authorization_required"
         if results:
             return results
         raise RuntimeError("Gmail is not connected.")
 
     # Controlled Gmail batch retrieval; keep requests bounded and user-scoped.
     quota_reached = False
-    batch_size = 20
-
-    def _handle_body_response(request_id, response, exception):
-        nonlocal quota_reached
-
-        if exception is not None:
-            if isinstance(exception, HttpError) and _is_gmail_quota_error(exception):
-                quota_reached = True
-                _set_gmail_quota_cooldown(user_id)
-            else:
-                logger.warning("Body fetch failed for %s: %s", request_id, exception)
-            return
-
-        try:
-            formatted = _format_email(response, include_body=True)
-            if not _has_email_body(formatted):
-                return
-            results[request_id] = formatted
-            _save_email_body_cache_item(user_id, request_id, formatted)
-        except Exception:
-            logger.exception("Could not process email body %s.", request_id)
+    permanent_authorization_failure = False
+    batch_size = GMAIL_BODY_REQUEST_BATCH_SIZE
 
     for offset in range(0, len(missing_ids), batch_size):
         if quota_reached or _gmail_quota_cooldown_active(user_id):
             break
 
         batch_ids = missing_ids[offset:offset + batch_size]
-        batch_request = service.new_batch_http_request(callback=_handle_body_response)
-        for email_id in batch_ids:
-            request = service.users().messages().get(
-                userId="me",
-                id=email_id,
-                format="full",
-            )
-            batch_request.add(request, request_id=email_id)
+        pending_ids = list(batch_ids)
+        for attempt in range(GMAIL_METADATA_MAX_RETRIES + 1):
+            failed_this_attempt = []
 
-        try:
-            batch_request.execute()
-        except Exception as exc:
-            if isinstance(exc, HttpError) and _is_gmail_quota_error(exc):
-                _set_gmail_quota_cooldown(user_id)
+            def _handle_body_response(request_id, response, exception):
+                nonlocal quota_reached, permanent_authorization_failure
+                if exception is not None:
+                    failure_code, retry_after, is_permanent_auth, is_quota = (
+                        _classify_gmail_body_failure(exception)
+                    )
+                    if is_quota:
+                        _set_gmail_quota_cooldown(user_id, retry_after)
+                        quota_reached = True
+                    if is_permanent_auth:
+                        permanent_authorization_failure = True
+                    with _GMAIL_FETCH_LOCKS_GUARD:
+                        _GMAIL_BODY_FAILURE_CODES[user_id] = failure_code
+                        if retry_after:
+                            _GMAIL_BODY_RETRY_AFTER[user_id] = max(
+                                int(_GMAIL_BODY_RETRY_AFTER.get(user_id, 0)),
+                                retry_after,
+                            )
+                    logger.warning(
+                        "Gmail body item failed; account-scoped retry pending "
+                        "(failure_code=%s).",
+                        failure_code,
+                    )
+                    failed_this_attempt.append(str(request_id))
+                    return
+
+                try:
+                    formatted = _format_email(response, include_body=True)
+                    if not _has_email_body(formatted):
+                        failed_this_attempt.append(str(request_id))
+                        return
+                    results[str(request_id)] = formatted
+                    _save_email_body_cache_item(user_id, str(request_id), formatted)
+                except Exception:
+                    failed_this_attempt.append(str(request_id))
+                    logger.exception("Could not process Gmail body response.")
+
+            batch_request = service.new_batch_http_request(callback=_handle_body_response)
+            for email_id in pending_ids:
+                request = service.users().messages().get(
+                    userId="me",
+                    id=email_id,
+                    format="full",
+                )
+                batch_request.add(request, request_id=email_id)
+
+            try:
+                _pace_gmail_api_batch(user_id)
+                batch_request.execute()
+            except Exception as exc:
+                logger.warning(
+                    "Gmail body batch failed; account-scoped retry pending "
+                    "(failure_code=%s, item_count=%s).",
+                    _safe_gmail_failure_code(exc),
+                    len(pending_ids),
+                )
+                failure_code, retry_after, is_permanent_auth, is_quota = (
+                    _classify_gmail_body_failure(exc)
+                )
+                if is_quota:
+                    _set_gmail_quota_cooldown(user_id, retry_after)
+                    quota_reached = True
+                if is_permanent_auth:
+                    permanent_authorization_failure = True
+                with _GMAIL_FETCH_LOCKS_GUARD:
+                    _GMAIL_BODY_FAILURE_CODES[user_id] = failure_code
+                    if retry_after:
+                        _GMAIL_BODY_RETRY_AFTER[user_id] = max(
+                            int(_GMAIL_BODY_RETRY_AFTER.get(user_id, 0)),
+                            retry_after,
+                        )
+                failed_this_attempt.extend(pending_ids)
+
+            pending_ids = [
+                email_id for email_id in dict.fromkeys(failed_this_attempt)
+                if email_id not in results
+            ]
+            if (
+                not pending_ids or quota_reached or permanent_authorization_failure
+                or attempt >= GMAIL_METADATA_MAX_RETRIES
+            ):
                 break
-            logger.exception("Gmail body batch failed for user %s.", user_id)
+            time.sleep(0.25 * (attempt + 1))
 
     logger.info(
         "Body fetch user %s: %s usable bodies from %s requested IDs.",
@@ -1297,6 +1986,127 @@ def fetch_email_bodies_for_user(user_id, email_ids):
     )
 
     return results
+
+
+def _get_missing_gmail_body_ids(user_id):
+    user_id = str(user_id)
+    connection = _connect_db()
+    try:
+        rows = connection.execute("""
+            SELECT metadata.message_id
+            FROM gmail_inbox_metadata_cache AS metadata
+            WHERE metadata.user_id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM gmail_email_body_cache AS body
+                  WHERE body.user_id = metadata.user_id
+                    AND body.message_id = metadata.message_id
+              )
+            ORDER BY metadata.fetched_at DESC, metadata.message_id
+        """, (user_id,)).fetchall()
+    finally:
+        connection.close()
+    return [str(row[0]) for row in rows]
+
+
+def _get_gmail_metadata_count(user_id):
+    connection = _connect_db()
+    try:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM gmail_inbox_metadata_cache WHERE user_id = ?",
+            (str(user_id),),
+        ).fetchone()
+    finally:
+        connection.close()
+    return int(row[0] if row else 0)
+
+
+def _fetch_missing_gmail_bodies_for_job(user_id, email_ids):
+    user_id = str(user_id)
+    try:
+        results = fetch_email_bodies_for_user(user_id, email_ids)
+    except Exception:
+        logger.warning("Background Gmail body fetch failed (failure_code=body_fetch_error).")
+        results = {}
+
+    with _GMAIL_FETCH_LOCKS_GUARD:
+        failure_code = _GMAIL_BODY_FAILURE_CODES.pop(user_id, None)
+        response_retry_after = int(_GMAIL_BODY_RETRY_AFTER.pop(user_id, 0) or 0)
+    pending_ids = _get_missing_gmail_body_ids(user_id)
+    retry_after = max(
+        response_retry_after,
+        get_gmail_quota_retry_after_seconds_for_user(user_id),
+    )
+    status = get_gmail_status(user_id)
+    permanent_auth = (
+        failure_code == "gmail_authorization_required"
+        or status.get("reauthorization_required") is True
+        or status.get("connected") is False
+    )
+    if permanent_auth:
+        failure_code = "gmail_authorization_required"
+    elif retry_after > 0:
+        failure_code = "gmail_quota"
+    elif pending_ids and not failure_code:
+        failure_code = "body_fetch_no_progress"
+    return FetchOutcome(
+        cached_ids=frozenset(str(value) for value in results),
+        failure_code=failure_code,
+        retry_after_seconds=retry_after,
+        permanent_authorization_failure=permanent_auth,
+    )
+
+
+def _ensure_gmail_body_job_coordinator():
+    global _GMAIL_BODY_JOB_STORE, _GMAIL_BODY_JOB_COORDINATOR
+    with _GMAIL_BODY_JOB_GUARD:
+        if _GMAIL_BODY_JOB_COORDINATOR is None:
+            _GMAIL_BODY_JOB_STORE = BodyJobStore(TOKEN_DB)
+            _GMAIL_BODY_JOB_COORDINATOR = BodyFetchCoordinator(
+                store=_GMAIL_BODY_JOB_STORE,
+                get_missing_ids=_get_missing_gmail_body_ids,
+                get_total_count=_get_gmail_metadata_count,
+                fetch_missing=_fetch_missing_gmail_bodies_for_job,
+                gmail_batch_size=GMAIL_BODY_REQUEST_BATCH_SIZE,
+                batches_per_cycle=GMAIL_BACKGROUND_BATCHES_PER_WORKER,
+                max_retry_cycles=GMAIL_BACKGROUND_MAX_RETRY_RESUMES,
+                quota_cooldown_seconds=GMAIL_QUOTA_COOLDOWN_SECONDS,
+                continue_delay_seconds=GMAIL_BACKGROUND_CONTINUE_DELAY_SECONDS,
+            )
+        return _GMAIL_BODY_JOB_COORDINATOR
+
+
+def ensure_gmail_body_fetch_for_user(user_id):
+    if user_id is None or str(user_id).strip() == "":
+        raise ValueError("A valid application user ID is required.")
+    return _ensure_gmail_body_job_coordinator().ensure(str(user_id).strip())
+
+
+def get_gmail_body_fetch_progress_for_user(user_id):
+    if user_id is None or str(user_id).strip() == "":
+        raise ValueError("A valid application user ID is required.")
+    return _ensure_gmail_body_job_coordinator().status(str(user_id).strip())
+
+
+def retry_gmail_body_fetch_for_user(user_id):
+    if user_id is None or str(user_id).strip() == "":
+        raise ValueError("A valid application user ID is required.")
+    user_id = str(user_id).strip()
+    connection = get_gmail_status(user_id)
+    if not connection.get("connected") or connection.get("reauthorization_required"):
+        coordinator = _ensure_gmail_body_job_coordinator()
+        progress = coordinator.status(user_id)
+        if progress.get("missing_body_count"):
+            coordinator.store.write(
+                user_id, status="authorization_required",
+                total_count=progress["total_count"],
+                cached_count=progress["cached_body_count"],
+                failure_code="gmail_authorization_required",
+                next_retry_at=None,
+            )
+        return coordinator.status(user_id)
+    return _ensure_gmail_body_job_coordinator().manual_retry(
+        user_id, authorization_validated=True
+    )
 
 
 # ============================================================
@@ -1593,15 +2403,7 @@ def register_gmail_oauth_routes(app, get_user_id):
 
             credentials = flow.credentials
 
-            ca_bundle = (
-                os.getenv("REQUESTS_CA_BUNDLE", "").strip()
-                or os.getenv("SSL_CERT_FILE", "").strip()
-            )
-            if ca_bundle and not os.path.isfile(ca_bundle):
-                raise RuntimeError("Configured HTTPS CA bundle is unavailable.")
-
-            gmail_http = httplib2.Http(ca_certs=ca_bundle or None)
-            authorized_http = AuthorizedHttp(credentials, http=gmail_http)
+            authorized_http = _build_gmail_authorized_http(credentials)
             service = build(
                 "gmail",
                 "v1",

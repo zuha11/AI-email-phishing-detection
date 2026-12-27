@@ -1,4 +1,7 @@
 import { API_BASE } from "../api";
+import PhishingWarningBanner from "../components/PhishingWarningBanner";
+import type { PhishingExplanation, PhishingExplanationRecoveryStatus } from "../utils/phishingExplanation";
+import { isActivePhishingEmail, type InboxOverrideValidationStatus } from "../utils/poc8DashboardHydration";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
@@ -36,6 +39,9 @@ export type InboxEmail = {
   classification?: "Safe" | "Spam" | "Phishing" | "Review" | "Pending";
   phishingStatus?: "Phishing" | "Legitimate" | "Review" | "Unclassified";
   reviewRequired?: boolean;
+  userInboxOverride?: boolean;
+  phishingExplanation?: PhishingExplanation;
+  phishingExplanationRecoveryStatus?: PhishingExplanationRecoveryStatus;
   body?: string;
   unread?: boolean;
 };
@@ -58,6 +64,7 @@ type InboxProps = {
   error: string;
   onRefresh: () => Promise<void>;
   onOpenEmail: (email: InboxEmail) => Promise<InboxEmail>;
+  overrideValidationStatus: InboxOverrideValidationStatus;
 };
 
 
@@ -79,6 +86,7 @@ export default function Inbox({
   loading,
   error,
   onOpenEmail,
+  overrideValidationStatus,
 }: InboxProps) {
   const [folder, setFolder] = useState<MailFolder>("Inbox");
   const [emailFilter, setEmailFilter] = useState<EmailFilter>("All");
@@ -368,7 +376,7 @@ export default function Inbox({
     }
 
     if (emailFilter === "Phishing") {
-      return folderEmails.filter((email) => email.classification === "Phishing");
+      return folderEmails.filter(isActivePhishingEmail);
     }
 
     return folderEmails.filter((email) => email.status === emailFilter);
@@ -455,6 +463,15 @@ export default function Inbox({
             <span className={`inbox-status ${selectedStatus.toLowerCase()}`}>
               {selectedStatus}
             </span>
+            {selected.classification === "Phishing" && (
+              <>
+                {selected.userInboxOverride && <p role="status">Moved to Inbox by user</p>}
+                <PhishingWarningBanner
+                  explanation={selected.phishingExplanation}
+                  recoveryStatus={selected.phishingExplanationRecoveryStatus}
+                />
+              </>
+            )}
             <div className="detail-divider" />
 
             {detailLoading ? (
@@ -732,6 +749,8 @@ export default function Inbox({
         <span>
           {folder === "Drafts" && draftsLoading
             ? "Loading drafts..."
+            : folder === "Inbox" && emailFilter === "Phishing" && overrideValidationStatus !== "validated"
+              ? overrideValidationStatus === "pending" ? "Verifying saved Inbox overrides…" : "Override verification unavailable; showing warnings"
             : `${visibleEmails.length} ${folder === "Drafts" ? "drafts" : "emails"}`}
         </span>
       </div>
@@ -739,7 +758,8 @@ export default function Inbox({
       <div className="inbox-list">
         {visibleEmails.length === 0 ? (
           <div className="empty-inbox">
-            {loading || (folder === "Drafts" && draftsLoading) ? (
+            {loading || (folder === "Drafts" && draftsLoading)
+              || (folder === "Inbox" && emailFilter === "Phishing" && overrideValidationStatus === "pending") ? (
               <>
                 <RefreshCw size={28} />
                 <h2>Loading...</h2>
@@ -760,6 +780,7 @@ export default function Inbox({
                     emailFilter === "Spam" ? "No spam emails found" :
                     
                     emailFilter === "Unclassified" ? "No unclassified emails" :
+                    folder === "Inbox" && emailFilter === "Phishing" && overrideValidationStatus === "failed" ? "Saved Inbox overrides could not be verified. Phishing warnings remain active." :
                     "No emails found"}
                 </h2>
               </>
@@ -805,7 +826,7 @@ export default function Inbox({
 
               <div className="inbox-message">
                 <strong>{email.subject}</strong>
-                <span> â€” {email.preview}</span>
+                <span> — {email.preview}</span>
               </div>
 
               {folder === "Drafts" ? (
@@ -820,6 +841,7 @@ export default function Inbox({
                       email.classification === "Spam" || email.classification === "Phishing" || email.classification === "Review" ? <AlertTriangle size={12} /> : null}
                     {email.classification ?? "Analysis pending"}
                   </span>
+                  {email.userInboxOverride && <span className="inbox-status">Moved to Inbox by user</span>}
 
                   <span className="inbox-status">
                     <Mail size={12} />
@@ -876,7 +898,11 @@ export default function Inbox({
       </div>
 
       <div className="inbox-footer">
-        Showing {Math.min(renderLimit, visibleEmails.length)} of {filteredEmails.length} emails
+        {folder === "Inbox" && emailFilter === "Phishing" && overrideValidationStatus !== "validated"
+          ? overrideValidationStatus === "pending"
+            ? "Verifying saved Inbox overrides…"
+            : "Override verification unavailable; Phishing warnings remain active."
+          : `Showing ${Math.min(renderLimit, visibleEmails.length)} of ${filteredEmails.length} emails`}
       </div>
 
     </section>

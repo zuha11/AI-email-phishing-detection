@@ -1,5 +1,7 @@
 import { API_BASE } from "../api";
+import { describePOC8FeedbackOutcome, type FeedbackOutcomeStatus, type POC8FeedbackResponse } from "../utils/poc8FeedbackOutcome";
 import { sanitizeCachedPhishingExplanation, sanitizePhishingExplanationRecoveryStatus, type PhishingExplanation, type PhishingExplanationRecoveryStatus } from "../utils/phishingExplanation";
+import { isActivePhishingEmail, type InboxOverrideValidationStatus } from "../utils/poc8DashboardHydration";
 import {
   useCallback,
   useEffect,
@@ -27,11 +29,32 @@ type SpamPhishingProps = {
     subject: string;
     preview: string;
     time: string;
+    userInboxOverride?: boolean;
+    classification?: string;
+    classificationVersion?: string;
+    manualSafeOverride?: boolean;
+    address?: string;
+    phishingExplanation?: PhishingExplanation;
+    phishingExplanationRecoveryStatus?: PhishingExplanationRecoveryStatus;
   }>;
   emailsLoaded?: boolean;
+  overrideValidationStatus: InboxOverrideValidationStatus;
+  classificationVersion: string;
   onAddAnotherAccount?: () => void;
-  onFeedbackSubmitted?: () => void;
+  onFeedbackSubmitted?: (result?: {
+    correction?: {
+      status?: string;
+      applied?: boolean;
+      email_id?: string;
+      classification?: string;
+      classification_version?: string;
+      folder_override?: "INBOX";
+      message?: string;
+    } | null;
+  }, responseUserId?: string) => void;
 };
+
+type FeedbackSubmitResult = NonNullable<SpamPhishingProps["onFeedbackSubmitted"]> extends (result?: infer T) => void ? T : never;
 
 const FLOODING_AUTO_REFRESH_MS = 5 * 60 * 1000;
 
@@ -45,29 +68,10 @@ type Threat = {
   email: string;
   category: string;
   reason: string;
-  isDemo?: boolean;
   riskScore?: number;
   timestamp?: string;
   phishingExplanation?: PhishingExplanation;
   phishingExplanationRecoveryStatus?: PhishingExplanationRecoveryStatus;
-};
-
-type CachedClassificationEmail = {
-  id: string | number | undefined;
-  email_id: string | number | undefined;
-  sender?: string;
-  address?: string;
-  subject?: string;
-  preview?: string;
-  body?: string;
-  time?: string;
-  status?: string;
-  classification?: string;
-  classificationVersion?: string;
-  manualSafeOverride?: boolean;
-  phishingStatus?: string;
-  phishingExplanation?: unknown;
-  phishingExplanationRecoveryStatus?: unknown;
 };
 
 type POC7Result = {
@@ -85,52 +89,7 @@ export const SMARTMAIL_THREAT_QUEUE_KEY = "smartmail_threat_queue";
 // HTTPS matches the Flask server address.
 
 
-const demoThreats: Threat[] = [
-  {
-    id: 3,
-    sender: "SBI Net Banking",
-    subject: "URGENT: Your account has been suspended",
-    type: "PHISHING",
-    email: "noreply@sbi-secure-alerts.xyz",
-    category: "Banking / Finance",
-    isDemo: true,
-    reason:
-      "Demonstration phishing example. It uses urgent language and a suspicious sender domain to create pressure.",
-  },
-  {
-    id: 4,
-    sender: "HDFC Credit Cards",
-    subject: "Action Required: Card Verification",
-    type: "PHISHING",
-    email: "verify@hdfc-card-alert.example",
-    category: "Banking / Finance",
-    isDemo: true,
-    reason:
-      "Demonstration phishing example. It requests card verification and uses pressure to encourage immediate action.",
-  },
-  {
-    id: 5,
-    sender: "ICICI Bank Security",
-    subject: "Unusual login activity",
-    type: "PHISHING",
-    email: "security@icici-account-alert.example",
-    category: "Banking / Finance",
-    isDemo: true,
-    reason:
-      "Demonstration phishing example. It uses an account-security warning and requests verification through a suspicious sender domain.",
-  },
-  {
-    id: 6,
-    sender: "Amazon Account Support",
-    subject: "Your Account Has Been Temporarily Locked",
-    type: "PHISHING",
-    email: "support@amazon-security-alert.example",
-    category: "Online Shopping",
-    isDemo: true,
-    reason:
-      "Demonstration phishing example. It uses an account-lock warning to create urgency and encourage the recipient to verify account details.",
-  },
-];
+
 
 function convertTimestamp(value: string | undefined): string | null {
   if (!value) return null;
@@ -164,11 +123,7 @@ function mapPOC7Results(results: POC7Result[]): Threat[] {
     timestamp: result.timestamp,
   }));
 }
-export default function SpamPhishing({ userId, emails = [], emailsLoaded = false, onFeedbackSubmitted }: SpamPhishingProps) {
-  const sharedEmailsRef = useRef(emails);
-  useEffect(() => {
-    sharedEmailsRef.current = emails;
-  }, [emails]);
+export default function SpamPhishing({ userId, emails = [], emailsLoaded = false, overrideValidationStatus, classificationVersion, onFeedbackSubmitted }: SpamPhishingProps) {
   const [selectedThreat, setSelectedThreat] = useState<Threat | null>(null);
 const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
   const [riskPage, setRiskPage] = useState(1);
@@ -180,17 +135,22 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
 
   const [feedbackThreat, setFeedbackThreat] = useState<Threat | null>(null);
   const [feedbackType, setFeedbackType] = useState<"HELPFUL" | "NOT_HELPFUL">("HELPFUL");
+  const [reportIncorrect, setReportIncorrect] = useState(false);
+  const [moveToInbox, setMoveToInbox] = useState(false);
   const [feedbackComment, setFeedbackComment] = useState("");
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState("");
   const [feedbackError, setFeedbackError] = useState("");
+  const [feedbackOutcomeStatus, setFeedbackOutcomeStatus] = useState<FeedbackOutcomeStatus | null>(null);
 
   const submitFeedback = async () => {
     if (!feedbackThreat?.emailId || feedbackSubmitting) return;
+    const submittingUserId = userId ?? "";
 
     setFeedbackSubmitting(true);
     setFeedbackError("");
     setFeedbackMessage("");
+    setFeedbackOutcomeStatus(null);
 
     try {
       const response = await fetch(`${API_BASE}/api/feedback`, {
@@ -201,6 +161,13 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
           email_id: feedbackThreat.emailId,
           classification: feedbackThreat.type,
           feedback_type: feedbackType,
+          report_incorrect: feedbackType === "NOT_HELPFUL"
+            && reportIncorrect
+            && (feedbackThreat.type === "PHISHING" || feedbackThreat.type === "SPAM"),
+          move_to_inbox: feedbackType === "NOT_HELPFUL"
+            && reportIncorrect
+            && moveToInbox
+            && feedbackThreat.type === "PHISHING",
           comment: feedbackComment.trim(),
         }),
       });
@@ -211,12 +178,20 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
         throw new Error(data.message || data.error || "Could not submit feedback.");
       }
 
-      setFeedbackMessage("Your feedback was submitted successfully!");
-      window.setTimeout(() => {
-        setFeedbackThreat(null);
-        onFeedbackSubmitted?.();
-      }, 1200);
+      const correctionRequested = feedbackType === "NOT_HELPFUL"
+        && reportIncorrect
+        && (feedbackThreat.type === "PHISHING" || feedbackThreat.type === "SPAM");
+      const outcome = describePOC8FeedbackOutcome(
+        feedbackType,
+        correctionRequested,
+        data as POC8FeedbackResponse,
+      );
+      setFeedbackMessage(outcome.message);
+      setFeedbackOutcomeStatus(outcome.status);
+      setFeedbackComment("");
+      onFeedbackSubmitted?.(data as FeedbackSubmitResult, submittingUserId);
     } catch (error) {
+      setFeedbackOutcomeStatus(null);
       setFeedbackError(
         error instanceof Error ? error.message : "Could not submit feedback."
       );
@@ -225,7 +200,49 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
     }
   };
 
-  const [classificationThreats, setClassificationThreats] = useState<Threat[]>([]);
+  const classificationThreats = useMemo((): Threat[] => {
+    if (!emailsLoaded) return [];
+    return emails.flatMap((email, index) => {
+      if (
+        email.manualSafeOverride !== true
+        && String(email.classificationVersion ?? "") !== classificationVersion
+      ) return [];
+
+      const finalClassification = String(email.classification ?? "").toLowerCase();
+      if (finalClassification === "phishing" && !isActivePhishingEmail(email)) return [];
+
+      let type: Threat["type"];
+      if (finalClassification === "phishing") type = "PHISHING";
+      else if (finalClassification === "review") type = "REVIEW";
+      else if (finalClassification === "spam") type = "SPAM";
+      else return [];
+
+      const sender = email.sender || email.address || "Unknown sender";
+      return [{
+        id: `classified-${email.id || index}`,
+        emailId: email.id,
+        sender,
+        subject: email.subject || "(No subject)",
+        type,
+        email: email.address || sender,
+        category: type === "REVIEW" ? "Security Review" :
+          type === "PHISHING" ? "Combined Phishing" : "Combined Spam",
+        reason: type === "REVIEW"
+          ? "Combined security routing requires review."
+          : type === "PHISHING"
+            ? "Classified as phishing by combined security routing."
+            : "Classified as spam by combined security routing.",
+        timestamp: convertTimestamp(email.time) ?? undefined,
+        phishingExplanation: type === "PHISHING"
+          ? sanitizeCachedPhishingExplanation(email.phishingExplanation)
+          : undefined,
+        phishingExplanationRecoveryStatus: type === "PHISHING"
+          ? sanitizePhishingExplanationRecoveryStatus(email.phishingExplanationRecoveryStatus)
+          : undefined,
+      }];
+    });
+  }, [emails, emailsLoaded, classificationVersion]);
+
   const poc7CacheKey = `smartmail_poc7_results_user_${userId}`;
   const [poc7FloodingThreats, setPoc7FloodingThreats] = useState<Threat[]>(() => {
     try {
@@ -237,91 +254,6 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
     }
   });
   const poc7ScanInProgressRef = useRef(false);
-  const loadClassificationThreats = useCallback(() => {
-    try {
-      if (!userId) {
-        setClassificationThreats([]);
-        return;
-      }
-
-      const cacheKey = `smartmail_classified_emails_v12_user_${userId}`;
-      const cacheVersion = localStorage.getItem(
-        `smartmail_classification_version_user_${userId}`
-      );
-      const raw = localStorage.getItem(cacheKey);
-      const cached: CachedClassificationEmail[] = raw ? JSON.parse(raw) : [];
-
-      if (!Array.isArray(cached) || !cacheVersion) {
-        setClassificationThreats([]);
-        return;
-      }
-
-      const mapped: Threat[] = cached.flatMap((email, index) => {
-        if (
-          email.manualSafeOverride !== true &&
-          String(email.classificationVersion ?? "") !== cacheVersion
-        ) {
-          return [];
-        }
-        const finalClassification = String(email.classification ?? "").toLowerCase();
-
-        let type: Threat["type"];
-        if (finalClassification === "phishing") {
-          type = "PHISHING";
-        } else if (finalClassification === "review") {
-          type = "REVIEW";
-        } else if (finalClassification === "spam") {
-          type = "SPAM";
-        } else {
-          return [];
-        }
-
-        const sender = email.sender || email.address || "Unknown sender";
-
-        return [{
-          id: `classified-${email.id ?? email.email_id ?? index}`,
-          emailId: String(email.id ?? email.email_id ?? ""),
-          sender,
-          subject: email.subject || "(No subject)",
-          type,
-          email: email.address || sender,
-          category: type === "REVIEW" ? "Security Review" :
-                    type === "PHISHING" ? "Combined Phishing" : "Combined Spam",
-          reason: type === "REVIEW"
-            ? "Combined security routing requires review."
-            : type === "PHISHING"
-              ? "Classified as phishing by combined security routing."
-              : "Classified as spam by combined security routing.",
-          timestamp: convertTimestamp(email.time) ?? undefined,
-          phishingExplanation: type === "PHISHING"
-            ? sanitizeCachedPhishingExplanation(email.phishingExplanation)
-            : undefined,
-          phishingExplanationRecoveryStatus: type === "PHISHING"
-            ? sanitizePhishingExplanationRecoveryStatus(email.phishingExplanationRecoveryStatus)
-            : undefined,
-        }];
-      });
-
-      setClassificationThreats(mapped);
-    } catch (error) {
-      console.error("Could not load POC2/POC3 classifications:", error);
-    }
-  }, [userId]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(loadClassificationThreats, 0);
-
-    window.addEventListener("smartmail-classifications-updated", loadClassificationThreats);
-    window.addEventListener("focus", loadClassificationThreats);
-
-    return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener("smartmail-classifications-updated", loadClassificationThreats);
-      window.removeEventListener("focus", loadClassificationThreats);
-    };
-  }, [loadClassificationThreats]);
-
-
   const historySyncSignatureRef = useRef("");
 
   // Restore and persist account-scoped SPAM/PHISHING history.
@@ -414,7 +346,7 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
   }, [userId, classificationThreats]);
 
   const threats = useMemo(
-    () => [...classificationThreats, ...poc7FloodingThreats, ...demoThreats],
+    () => [...classificationThreats, ...poc7FloodingThreats],
     [classificationThreats, poc7FloodingThreats]
   );
 
@@ -970,7 +902,13 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
           </div>
         </div>
 
-        
+        {overrideValidationStatus !== "validated" && (
+          <div role="status" className="sp-scan-banner">
+            {overrideValidationStatus === "pending"
+              ? "Verifying saved Inbox overrides. Phishing warnings remain visible while verification is pending."
+              : "Saved Inbox overrides could not be verified. Phishing warnings remain visible; counts are unavailable."}
+          </div>
+        )}
 
         <div
           className="sp-summary-grid"
@@ -1286,7 +1224,7 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
               <h2 style={{ color: "#ffffff", fontSize: 14, margin: 0 }}>
                 Detected Flooding Activity
               </h2>
-              <p style={{ color: "#aab5d1", fontSize: 10, margin: "4px 0 0" }}>POC7 Candidate4 email flooding results</p>
+              <p style={{ color: "#aab5d1", fontSize: 10, margin: "4px 0 0" }}>Email flooding detection results</p>
             </div>
 
             {queueDisplayThreats.filter((threat) => threat.type === "FLOODING").length === 0 ? (
@@ -1295,10 +1233,10 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
               </div>
             ) : (
               <div style={{ overflowX: "auto" }}>
-                <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 700 }}>
                   <thead>
                     <tr style={{ background: "#0b2558", textAlign: "left" }}>
-                      {["SENDER", "SUBJECT", "CATEGORY", "RISK LEVEL", "RISK SCORE", "DETECTED AT", "ACTION"].map((heading) => (
+                      {["SENDER", "SUBJECT", "RISK LEVEL", "RISK SCORE", "DETECTED AT", "ACTION"].map((heading) => (
                         <th key={heading} style={{ padding: "13px 12px", color: "#aab5d1", fontSize: 8 }}>{heading}</th>
                       ))}
                     </tr>
@@ -1310,9 +1248,7 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
                       <tr key={`flooding-${threat.id}`} style={{ borderTop: "1px solid #343244" }}>
                         <td style={{ padding: 16, color: "#fff" }}>{threat.sender}</td>
                         <td style={{ padding: 16, color: "#d5def2" }}>{threat.subject}</td>
-                        <td style={{ padding: 16, color: "#aab7d5" }}>{threat.category}</td>
-        
-          <td style={{ padding: 16, color: "#ffc66d" }}>{threat.riskLevel || "Unavailable"}</td>
+                        <td style={{ padding: 16, color: "#ffc66d" }}>{threat.riskLevel || "Unavailable"}</td>
                         <td style={{ padding: 16, color: "#d5def2" }}>{threat.riskScore ?? "Unavailable"}</td>
                         <td style={{ padding: 16, color: "#aab7d5" }}>{threat.timestamp ? new Date(threat.timestamp).toLocaleString() : "Unavailable"}</td>
                         <td style={{ padding: 16 }}>
@@ -1345,7 +1281,7 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
           onClick={() => setFeedbackThreat(null)}
         >
           <section
-            className="sp-modal"
+            className="sp-modal feedback-contrast-dialog"
             role="dialog"
             aria-modal="true"
             aria-labelledby="feedback-title"
@@ -1361,24 +1297,46 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
               overflowY: "auto",
             }}
           >
-            <h2 id="feedback-title">Share your feedback</h2>
-            <p>Was this {feedbackThreat.type} classification helpful?</p>
+            <h2 id="feedback-title" className="feedback-contrast-copy">Share your feedback</h2>
+            <p className="feedback-contrast-copy">Was this {feedbackThreat.type} classification helpful?</p>
 
-            <label style={{ display: "block", marginBottom: 10 }}>
+            <label className="feedback-contrast-choice" style={{ display: "block", marginBottom: 10 }}>
               <input
                 type="radio"
                 checked={feedbackType === "HELPFUL"}
-                onChange={() => setFeedbackType("HELPFUL")}
+                onChange={() => { setFeedbackType("HELPFUL"); setMoveToInbox(false); }}
               /> Helpful
             </label>
 
-            <label style={{ display: "block", marginBottom: 12 }}>
+            <label className="feedback-contrast-choice" style={{ display: "block", marginBottom: 12 }}>
               <input
                 type="radio"
                 checked={feedbackType === "NOT_HELPFUL"}
                 onChange={() => setFeedbackType("NOT_HELPFUL")}
               /> Not helpful
             </label>
+
+            {feedbackType === "NOT_HELPFUL"
+              && (feedbackThreat.type === "PHISHING" || feedbackThreat.type === "SPAM") && (
+              <label className="feedback-contrast-choice" style={{ display: "flex", gap: 8, alignItems: "flex-start", margin: "8px 0 14px" }}>
+                <input
+                  type="checkbox"
+                  checked={reportIncorrect}
+                  onChange={(event) => { setReportIncorrect(event.target.checked); if (!event.target.checked) setMoveToInbox(false); }}
+                  style={{ marginTop: 3 }}
+                />
+                <span>{feedbackThreat.type === "PHISHING"
+                  ? "Report this as an incorrect Phishing classification and recheck this email. Confirm the Inbox move below only if you want to move it despite the AI Phishing classification."
+                  : "Report this as an incorrect Spam classification and recheck this email before moving it to Safe."}</span>
+              </label>
+            )}
+
+            {feedbackType === "NOT_HELPFUL" && reportIncorrect && feedbackThreat.type === "PHISHING" && (
+              <label className="feedback-contrast-choice" style={{ display: "flex", gap: 8, alignItems: "flex-start", margin: "8px 0 14px" }}>
+                <input type="checkbox" checked={moveToInbox} onChange={(event) => setMoveToInbox(event.target.checked)} style={{ marginTop: 3 }} />
+                <span>Confirm: move this email to Inbox despite its AI Phishing classification. The Phishing warning remains.</span>
+              </label>
+            )}
 
             <textarea
               value={feedbackComment}
@@ -1392,7 +1350,7 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
               <p style={{ color: "#c62828" }}>{feedbackError}</p>
             )}
             {feedbackMessage && (
-              <p style={{ color: "#55d99a" }}>{feedbackMessage}</p>
+              <p role="status" aria-live="polite" style={{ color: feedbackOutcomeStatus === "retained" || feedbackOutcomeStatus === "unknown" || feedbackOutcomeStatus === "reassessment-failed" ? "#fbbf24" : "#55d99a" }}>{feedbackMessage}</p>
             )}
 
             <div
@@ -1452,7 +1410,7 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
                   cursor: "pointer",
                 }}
               >
-                Cancel
+                {feedbackMessage || feedbackError ? "Close" : "Cancel"}
               </button>
             </div>
           </section>
@@ -1617,6 +1575,27 @@ const [selectedRiskLevel, setSelectedRiskLevel] = useState<string | null>(null);
             >
               {selectedThreat.reason}
             </p>
+
+            {(selectedThreat.type === "PHISHING" || selectedThreat.type === "SPAM")
+              && selectedThreat.emailId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFeedbackType("HELPFUL");
+                  setReportIncorrect(false);
+                  setMoveToInbox(false);
+                  setFeedbackComment("");
+                  setFeedbackMessage("");
+                  setFeedbackError("");
+                  setFeedbackOutcomeStatus(null);
+                  setFeedbackThreat(selectedThreat);
+                  setSelectedThreat(null);
+                }}
+                style={{ marginTop: 12, padding: "9px 14px", borderRadius: 8, border: "1px solid #64748b", background: "#fff", color: "#1f2937", cursor: "pointer" }}
+              >
+                Give feedback
+              </button>
+            )}
 
             {selectedThreat.type === "PHISHING" && (
               <p

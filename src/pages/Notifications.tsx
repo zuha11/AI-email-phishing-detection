@@ -137,7 +137,7 @@ export default function Notifications({
           id: `${email.id}:phishing`,
           email,
           title: "Phishing email detected",
-          description: `${email.sender} â€” ${email.subject}`,
+          description: `${email.sender} — ${email.subject}`,
           priority: "High",
           kind: "phishing",
         });
@@ -147,11 +147,11 @@ export default function Notifications({
         items.push({
           id: `${email.id}:review`,
           email,
-          title: "Suspicious email â€” Review required",
+          title: "Suspicious email — Review required",
           description:
             email.reviewReasons?.length
-              ? email.reviewReasons.join(" â€¢ ")
-              : `${email.sender} â€” ${email.subject}`,
+              ? email.reviewReasons.join(" • ")
+              : `${email.sender} — ${email.subject}`,
           priority: "Medium",
           kind: "review",
         });
@@ -162,7 +162,7 @@ export default function Notifications({
           id: `${email.id}:spam`,
           email,
           title: "Spam detected",
-          description: `${email.sender} â€” ${email.subject}`,
+          description: `${email.sender} — ${email.subject}`,
           priority: "Low",
           kind: "spam",
         });

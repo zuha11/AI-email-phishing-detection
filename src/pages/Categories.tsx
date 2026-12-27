@@ -1,6 +1,13 @@
 
 import { API_BASE } from "../api";
 import { buildPOC4SafeSnapshot, type POC4SourceEmail } from "../utils/poc4SafeEligibility";
+import {
+  compactCategoryEmailList,
+  getCategoryCacheKey,
+  readAndCompactCategoryCache,
+  type CategoryCacheRecord,
+  type CategoryEmailCacheRecord,
+} from "../utils/categoryCacheStorage";
 
 import {
   BriefcaseBusiness,
@@ -47,40 +54,24 @@ type CategoryDefinition = {
   aliases: string[];
 };
 
-type CategoryEmail = {
-  id: string;
-  sender: string;
-  address: string;
-  subject: string;
-  preview: string;
-  time: string;
-  category: string;
-  categories: string[];
+type CategoryEmail = CategoryEmailCacheRecord;
+type ExtractedCategoryEmail = CategoryEmail & {
   raw: Record<string, unknown>;
 };
-
-type CategoryCache = { emails: CategoryEmail[]; updatedAt: number; snapshotKey?: string };
+type CategoryCache = CategoryCacheRecord;
 const categoryEmailCache = new Map<string, CategoryCache>();
 
 function readPersistentCategoryCache(
   cacheKey: string
 ): CategoryCache | undefined {
-  try {
-    const saved = localStorage.getItem(cacheKey);
-    if (!saved) return undefined;
+  return readAndCompactCategoryCache(localStorage, cacheKey);
+}
 
-    const parsed = JSON.parse(saved);
-    if (
-      parsed &&
-      Array.isArray(parsed.emails) &&
-      typeof parsed.updatedAt === "number"
-    ) {
-      return parsed;
-    }
-  } catch (error) {
-    console.warn("Could not read saved category emails:", error);
-  }
-  return undefined;
+function getCategoryCache(cacheKey: string): CategoryCache | undefined {
+  const memoryCache = categoryEmailCache.get(cacheKey);
+  return memoryCache?.schemaVersion === 2
+    ? memoryCache
+    : readPersistentCategoryCache(cacheKey);
 }
 
 const categories: CategoryDefinition[] = [
@@ -220,7 +211,7 @@ function normalizeCategory(value: string): string {
 function normalizeEmail(
   item: Record<string, unknown>,
   index: number
-): CategoryEmail {
+): ExtractedCategoryEmail {
   const nestedPrediction =
     item.prediction && typeof item.prediction === "object"
       ? (item.prediction as Record<string, unknown>)
@@ -298,7 +289,7 @@ function normalizeEmail(
   };
 }
 
-function extractEmails(payload: unknown): CategoryEmail[] {
+function extractEmails(payload: unknown): ExtractedCategoryEmail[] {
   const arrayKeys = [
     "emails",
     "results",
@@ -357,15 +348,16 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
   );
 
   const [initialCategoryCache] = useState(() => {
-    const cacheKey = activeUserId ? `phishsense:categories:${activeUserId}` : "";
+    const cacheKey = activeUserId ? getCategoryCacheKey(activeUserId) : "";
     const cached = cacheKey
-      ? categoryEmailCache.get(cacheKey) ?? readPersistentCategoryCache(cacheKey)
+      ? getCategoryCache(cacheKey)
       : undefined;
     return cached
       ? { ...cached, emails: cached.emails.filter((email) => safeEmailIds.has(email.id)) }
       : undefined;
   });
   const [emails, setEmails] = useState<CategoryEmail[]>(initialCategoryCache?.emails ?? []);
+  const [deferredCount, setDeferredCount] = useState(initialCategoryCache?.deferredCount ?? 0);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(
     null
   );
@@ -389,14 +381,18 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
       if (!backgroundRefresh) setLoading(true);
       setError("");
 
-      const cacheKey = activeUserId ? `phishsense:categories:${activeUserId}` : "";
+      const cacheKey = activeUserId ? getCategoryCacheKey(activeUserId) : "";
       const cached = cacheKey
-        ? categoryEmailCache.get(cacheKey) ?? readPersistentCategoryCache(cacheKey)
+        ? getCategoryCache(cacheKey)
         : undefined;
       const filteredCached = cached?.emails.filter((email) => safeEmailIds.has(email.id)) ?? [];
 
-      if (!forceRefresh && cached?.snapshotKey === safeSnapshot.snapshotKey) {
+      if (
+        !forceRefresh && cached?.snapshotKey === safeSnapshot.snapshotKey &&
+        (cached.deferredCount ?? 0) === 0
+      ) {
         setEmails(filteredCached);
+        setDeferredCount(cached.deferredCount ?? 0);
         setLastUpdated(new Date(cached.updatedAt).toLocaleTimeString());
         setLoading(false);
         return;
@@ -478,8 +474,16 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
         }
 
         const safeIds = new Set(safeSnapshot.emails.map((email) => email.id));
-        const result = extractEmails(payload).filter((email) =>
+        const safeResults = extractEmails(payload).filter((email) =>
           safeIds.has(email.id) && email.raw.final_classification === "Safe"
+        );
+        const result = compactCategoryEmailList(safeResults);
+        const summary = payloadRecord.summary && typeof payloadRecord.summary === "object"
+          ? payloadRecord.summary as Record<string, unknown>
+          : {};
+        const nextDeferredCount = Math.max(
+          0,
+          Math.floor(Number(summary.deferred_body_count ?? summary.deferred_count ?? 0) || 0)
         );
         if (requestId !== requestSequence.current) return;
 
@@ -489,6 +493,8 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
             emails: result,
             updatedAt: Date.now(),
             snapshotKey: safeSnapshot.snapshotKey,
+            deferredCount: nextDeferredCount,
+            schemaVersion: 2,
           };
           categoryEmailCache.set(cacheKey, savedCache);
           try {
@@ -498,6 +504,7 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
           }
         }
         setEmails(result);
+        setDeferredCount(nextDeferredCount);
         setLastUpdated(new Date().toLocaleTimeString());
       } catch (err) {
         if (err instanceof Error && err.name === "AbortError") return;
@@ -526,22 +533,40 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
     );
   }, [activeUserId, loadCategorizedEmails]);
 
+  // The Gmail body-continuation candidate dispatches this account-scoped
+  // event when the cached-body count advances. It deliberately carries no IDs
+  // or message content. The existing classification event remains supported.
+  useEffect(() => {
+    const handleBodyCacheAdvanced = (event: Event) => {
+      const detail = (event as CustomEvent<{ userId?: string }>).detail;
+      if (!activeUserId || detail?.userId !== activeUserId) return;
+      void loadCategorizedEmails(undefined, true, true);
+    };
+    window.addEventListener("smartmail-body-cache-advanced", handleBodyCacheAdvanced);
+    return () => window.removeEventListener(
+      "smartmail-body-cache-advanced",
+      handleBodyCacheAdvanced
+    );
+  }, [activeUserId, loadCategorizedEmails]);
+
   // Category data is derived only from the current versioned Safe snapshot.
   // The backend receives this already-classified in-memory snapshot; it does
   // not retrieve Gmail or run security analysis.
   useEffect(() => {
     const controller = new AbortController();
-    const cacheKey = activeUserId ? `phishsense:categories:${activeUserId}` : "";
+    const cacheKey = activeUserId ? getCategoryCacheKey(activeUserId) : "";
     const cached = cacheKey
-      ? categoryEmailCache.get(cacheKey) ?? readPersistentCategoryCache(cacheKey)
+      ? getCategoryCache(cacheKey)
       : undefined;
     const filtered = cached?.emails.filter((email) => safeEmailIds.has(email.id)) ?? [];
     if (cached && cacheKey) {
       categoryEmailCache.set(cacheKey, { ...cached, emails: filtered });
       setEmails(filtered);
+      setDeferredCount(cached.deferredCount ?? 0);
       setLastUpdated(new Date(cached.updatedAt).toLocaleTimeString());
     } else {
       setEmails([]);
+      setDeferredCount(0);
     }
 
     const cacheAgeMs = cached ? Date.now() - cached.updatedAt : Number.POSITIVE_INFINITY;
@@ -553,7 +578,8 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
     const classificationRefreshPending = Boolean(
       activeUserId && localStorage.getItem(getCategoryRefreshKey(activeUserId)) === "13"
     );
-    const refreshTimer = classificationRefreshPending || !cacheIsFresh
+    const bodiesDeferred = Number(cached?.deferredCount ?? 0) > 0;
+    const refreshTimer = classificationRefreshPending || bodiesDeferred || !cacheIsFresh
       ? window.setTimeout(() => {
           void loadCategorizedEmails(controller.signal, classificationRefreshPending, Boolean(cached));
         }, 0)
@@ -1235,6 +1261,12 @@ function Categories({ userId, classifiedEmails = [] }: CategoriesProps) {
         {lastUpdated && (
           <div className="category-summary">
             <span>Last refreshed: {lastUpdated}</span>
+          </div>
+        )}
+
+        {deferredCount > 0 && (
+          <div className="category-message neutral" role="status">
+            {deferredCount} Safe {deferredCount === 1 ? "email is" : "emails are"} deferred until a complete cached message body is available. Categorization will retry when the body cache advances.
           </div>
         )}
 
