@@ -11,8 +11,11 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Callable, Iterable
+
+from database import auth_connection, using_postgres
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,14 @@ class BodyJobStore:
             """)
 
     def _connect(self):
+        production_token_db = (
+            Path(__file__).resolve().parent / "gmail_oauth_tokens.sqlite3"
+        ).resolve()
+        requested_db = Path(self.database_path).resolve()
+
+        if using_postgres() and requested_db == production_token_db:
+            return auth_connection()
+
         db = sqlite3.connect(self.database_path, timeout=30)
         db.row_factory = sqlite3.Row
         return db
@@ -101,6 +112,22 @@ class BodyJobStore:
     def claim(self, user_id: str, lease_seconds: int = 120) -> bool:
         now = time.time()
         with self._connection() as db:
+            if getattr(db, "postgres", False):
+                row = db.execute(
+                    "INSERT INTO gmail_body_fetch_jobs "
+                    "(user_id,status,lease_until,updated_at) "
+                    "VALUES(?, 'fetching', ?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET "
+                    "status='fetching', "
+                    "lease_until=EXCLUDED.lease_until, "
+                    "updated_at=EXCLUDED.updated_at "
+                    "WHERE gmail_body_fetch_jobs.lease_until IS NULL "
+                    "OR gmail_body_fetch_jobs.lease_until <= ? "
+                    "RETURNING user_id",
+                    (str(user_id), now + lease_seconds, now, now),
+                ).fetchone()
+                return row is not None
+
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT lease_until FROM gmail_body_fetch_jobs WHERE user_id=?",

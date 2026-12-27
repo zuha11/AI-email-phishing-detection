@@ -1,4 +1,4 @@
-﻿
+
 import os
 import re
 import json
@@ -27,6 +27,7 @@ from google_auth_httplib2 import AuthorizedHttp
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from body_fetch_continuation import BodyFetchCoordinator, BodyJobStore, FetchOutcome
+from database import auth_connection, using_postgres
 
 
 # ============================================================
@@ -78,13 +79,13 @@ GMAIL_HTTP_TIMEOUT_SECONDS = 20
 
 # Fetch only a small number of new metadata records per refresh.
 GMAIL_METADATA_FETCH_LIMIT = 25
-GMAIL_BACKGROUND_BATCHES_PER_WORKER = 4
+GMAIL_BACKGROUND_BATCHES_PER_WORKER = 2
 GMAIL_METADATA_MAX_RETRIES = 1
-GMAIL_BACKGROUND_CONTINUE_DELAY_SECONDS = 0.75
+GMAIL_BACKGROUND_CONTINUE_DELAY_SECONDS = 2.0
 GMAIL_METADATA_EVENT_LIMIT = 128
 GMAIL_BACKGROUND_MAX_RETRY_RESUMES = 3
 GMAIL_METADATA_JOB_RETRY_LIMIT = 1
-GMAIL_API_BATCH_PACING_SECONDS = 1.0
+GMAIL_API_BATCH_PACING_SECONDS = 2.0
 
 # Keep the frontend batch limit compatible with the existing API.
 GMAIL_BODY_BATCH_MAX = 200
@@ -584,12 +585,23 @@ def _get_fernet():
 
 
 def _connect_db():
+    production_token_db = os.path.abspath(
+        os.path.join(BASE_DIR, "gmail_oauth_tokens.sqlite3")
+    )
+    requested_db = os.path.abspath(TOKEN_DB)
+
+    if using_postgres() and requested_db == production_token_db:
+        return auth_connection()
+
     connection = sqlite3.connect(TOKEN_DB, timeout=30)
     connection.row_factory = sqlite3.Row
     return connection
 
 
 def init_gmail_oauth_db():
+    if using_postgres():
+        _ensure_gmail_body_job_coordinator()
+        return
     with _connect_db() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS gmail_oauth_tokens (
@@ -854,8 +866,8 @@ def _delete_old_inbox_cache_items(user_id, current_message_ids):
             connection.execute("DELETE FROM current_gmail_ids")
 
             connection.executemany("""
-                INSERT OR IGNORE INTO current_gmail_ids (message_id)
-                VALUES (?)
+                INSERT INTO current_gmail_ids (message_id)
+                VALUES (?) ON CONFLICT (message_id) DO NOTHING
             """, [(item,) for item in ids])
 
             connection.execute("""
@@ -1023,9 +1035,13 @@ def _save_pkce_verifier(state, user_id, verifier):
 
     with _connect_db() as connection:
         connection.execute("""
-            INSERT OR REPLACE INTO gmail_oauth_pkce
+            INSERT INTO gmail_oauth_pkce
                 (state, user_id, encrypted_verifier, created_at)
             VALUES (?, ?, ?, ?)
+            ON CONFLICT (state) DO UPDATE SET
+                user_id = EXCLUDED.user_id,
+                encrypted_verifier = EXCLUDED.encrypted_verifier,
+                created_at = EXCLUDED.created_at
         """, (
             state,
             str(user_id),

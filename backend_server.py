@@ -28,6 +28,11 @@ from src.pages.poc7_flooding_candidate4_20261223.candidate_impl import (
 )
 from backend.security_analysis import analyze_email, _load_model as load_security_model
 from auth_api import init_auth, get_current_user
+from database import (
+    auth_connection as shared_auth_connection,
+    mail_connection as shared_mail_connection,
+    using_postgres,
+)
 
 from gmail_oauth import (
     register_gmail_oauth_routes,
@@ -244,6 +249,8 @@ THREAT_HISTORY_DB = os.path.join(BASE_DIR, "auth_users.sqlite3")
 
 
 def history_connection():
+    if using_postgres():
+        return shared_auth_connection()
     conn = sqlite3.connect(THREAT_HISTORY_DB)
     conn.row_factory = sqlite3.Row
 
@@ -393,6 +400,8 @@ POC8_FOLDER_OVERRIDE_VERSION = "1"
 
 
 def feedback_connection():
+    if using_postgres():
+        return shared_auth_connection()
     conn = sqlite3.connect(FEEDBACK_DB)
     conn.row_factory = sqlite3.Row
 
@@ -891,6 +900,8 @@ MAIL_STORAGE_DB = os.path.join(
 
 
 def mail_connection():
+    if using_postgres():
+        return shared_mail_connection()
     conn = sqlite3.connect(MAIL_STORAGE_DB)
     conn.row_factory = sqlite3.Row
 
@@ -2642,9 +2653,3 @@ if __name__ == "__main__":
         debug=True,
         ssl_context=(ssl_cert, ssl_key),
     )
-
-
-
-
-
-

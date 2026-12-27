@@ -1,0 +1,35 @@
+﻿PhishSense SQLite-to-PostgreSQL Migration
+Created: 2026-12-28
+
+[auth_users.sqlite3]
+users
+passkey_credentials
+password_reset_tokens
+user_threat_scan_history
+threat_scan_history_by_user
+user_classification_feedback
+user_classification_corrections
+user_classification_folder_overrides
+
+[gmail_oauth_tokens.sqlite3]
+gmail_oauth_tokens
+gmail_oauth_pkce
+gmail_watch_state
+gmail_inbox_metadata_cache
+gmail_email_body_cache
+gmail_body_fetch_jobs
+
+[smartmail_mail.sqlite3]
+mail_drafts
+
+[SPECIAL HANDLING]
+Legacy threat_scan_history has no user_id; preserve separately.
+poc4_category_cache.sqlite3 was not found; do not migrate until located.
+Preserve encrypted OAuth values without decrypting or modifying them.
+Verify row counts and ownership after migration.
+Never modify source SQLite databases.
+
+[poc4_category_cache.sqlite3]
+poc4_category_cache
+Source: AI-email-phishing-detection-restored\poc4_category_cache.sqlite3
+Preserve encrypted_emails BLOB values unchanged.
