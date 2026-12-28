@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: phishsense-backend
+    runtime: python
+    plan: free
+    branch: phishsense-final-integration
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 120 backend_server:app
+    healthCheckPath: /api/health
