@@ -92,6 +92,7 @@ CORS(
                 "https://127.0.0.1:5174",
                 "https://localhost:5175",
                 "https://127.0.0.1:5175",
+                "https://phishsense-b64.pages.dev",
             ],
             "allow_headers": [
                 "Content-Type",
@@ -2653,3 +2654,5 @@ if __name__ == "__main__":
         debug=True,
         ssl_context=(ssl_cert, ssl_key),
     )
+
+
